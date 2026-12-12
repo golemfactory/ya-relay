@@ -270,6 +270,17 @@ impl Network {
             .collect()
     }
 
+    /// Bytes in the send buffer of a socket (TCP: not sent yet, or sent and
+    /// not acknowledged); `None` if there is no socket with this handle.
+    pub fn send_queue(&self, handle: SocketHandle) -> Option<usize> {
+        let iface_rfc = self.stack.iface();
+        let iface = iface_rfc.borrow();
+        let mut sockets = iface.sockets();
+        sockets
+            .find(|(h, _)| *h == handle)
+            .map(|(_, s)| s.send_queue())
+    }
+
     pub fn sockets_meta(&self) -> Vec<(SocketHandle, SocketDesc, SocketState<ChannelMetrics>)> {
         let iface_rfc = self.stack.iface();
         let iface = iface_rfc.borrow();
@@ -744,6 +755,7 @@ impl<T> Default for Channel<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fmt::Debug;
     use std::rc::Rc;
     use std::time::Duration;
@@ -1244,6 +1256,53 @@ mod tests {
                 re_bind(Medium::Ip, 0, 0),
             ))
             .await?
+    }
+
+    /// `send_queue` counts the bytes written and not acknowledged; a handle
+    /// with no socket gives `None`.
+    #[tokio::test]
+    async fn send_queue() -> anyhow::Result<()> {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let ip1 = Ipv4Address::new(10, 0, 0, 1);
+                let ip2 = Ipv4Address::new(10, 0, 0, 2);
+                let net1 = new_network(Medium::Ip, ip1.into(), StackConfig::default());
+                let net2 = new_network(Medium::Ip, ip2.into(), StackConfig::default());
+                net1.spawn_local();
+                net2.spawn_local();
+
+                let gone = net1.bind(Protocol::Udp, (ip1, 2))?;
+                net1.unbind(Protocol::Udp, (ip1, 2))?;
+                assert_eq!(net1.send_queue(gone), None);
+
+                net2.bind(Protocol::Tcp, (ip2, 1))?;
+                net_inject(
+                    UnboundedReceiverStream::new(net1.egress_receiver().unwrap())
+                        .map(|e| e.payload.into_vec()),
+                    net2.clone(),
+                );
+                // Net 2 to net 1 while `acks` is set; then no ACK reaches net 1.
+                let acks = Rc::new(Cell::new(true));
+                let pass = acks.clone();
+                net_inject(
+                    UnboundedReceiverStream::new(net2.egress_receiver().unwrap())
+                        .filter(move |_| futures::future::ready(pass.get()))
+                        .map(|e| e.payload.into_vec()),
+                    net1.clone(),
+                );
+
+                let conn = net1.connect((ip2, 1), Duration::from_secs(3)).await?;
+                assert_eq!(net1.send_queue(conn.handle), Some(0));
+                acks.set(false);
+                // Resolves once the data is in the send buffer; the poll sends it.
+                net1.stack.send(vec![1u8; 1000], conn, || ()).await?;
+                net1.poll();
+                // Longer than a poll interval: net 2 has sent its ACK by then.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(net1.send_queue(conn.handle), Some(1000));
+                Ok(())
+            })
+            .await
     }
 
     // Test case where establishing a maximum number of connections (equal to 65 534 connections) does not fail.
