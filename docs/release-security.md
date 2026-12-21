@@ -59,6 +59,12 @@ to suspect workflow runs as part of incident response.
    commit. Do not treat a checksum downloaded with an unverified binary as proof
    of trusted origin.
 
+If publication fails, rerun the failed job for the same tag. The job can
+resume a single GitHub Actions draft with the expected title. It keeps matching
+assets, uploads missing files and replaces incomplete or mismatched files.
+Before publication it checks the full list of assets and their SHA-256 digests.
+It stops on a published release, an unrelated draft or unexpected assets.
+
 ## Review for the 0.3.1 rebuild
 
 The review examined the local reachable commits attributed to `scx1332` and the

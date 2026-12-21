@@ -153,6 +153,11 @@ jobs:
           python3 scripts/ci/smoke-http.py /usr/bin/ya-relay-server
       - name: Check the Packslip archive and verify a local test signature
         run: bash scripts/ci/test-packslip.sh
+      - name: Test UI controls and draft recovery without publishing
+        run: |
+          apt-get install --no-install-recommends -y node-jsdom python3-yaml
+          node scripts/ci/test-ui.cjs
+          python3 scripts/ci/test-publish.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: verified-release
@@ -224,15 +229,69 @@ jobs:
         with:
           name: signed-packslip
           path: dist
-      - name: Publish once, after all assets are uploaded
+      # Keep the write job isolated from the checkout and artifact code.
+      - name: Resume a draft and publish only verified assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
+        working-directory: dist
+        shell: python3 -I {0}
         run: |
-          set -euo pipefail
-          cd dist
-          sha256sum --check SHA256SUMS
-          gh release create "$RELEASE_TAG" --verify-tag --draft --title "ya-relay-server ${RELEASE_TAG#v}" --notes-file RELEASE-NOTES.md
-          gh release upload "$RELEASE_TAG" ya-relay-server ./*.deb ./*.tar.gz release.toml packslip.sigstore.json Cargo.lock BUILD-INFO.json SHA256SUMS RELEASE-NOTES.md ELF-VERSIONS.txt LINKED-LIBRARIES.txt
-          gh release edit "$RELEASE_TAG" --draft=false --latest
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          tag = os.environ["RELEASE_TAG"]
+          title = "ya-relay-server " + tag.removeprefix("v")
+          releases = "repos/" + os.environ["GH_REPO"] + "/releases"
+          subprocess.run(["sha256sum", "--check", "--strict", "SHA256SUMS"], check=True)
+          names = ["ya-relay-server", "ya-relay-server_" + tag[1:] + "_amd64.deb",
+                   f"ya-relay-server-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+                   "release.toml", "packslip.sigstore.json", "Cargo.lock", "BUILD-INFO.json",
+                   "SHA256SUMS", "RELEASE-NOTES.md", "ELF-VERSIONS.txt", "LINKED-LIBRARIES.txt"]
+          expected = {name: "sha256:" + hashlib.sha256(Path(name).read_bytes()).hexdigest()
+                      for name in names}
+
+          def api(*args):
+              return json.loads(subprocess.check_output(["gh", "api", *args]))
+
+          def find_draft():
+              pages = api(releases + "?per_page=100", "--paginate", "--slurp")
+              matches = [r for page in pages for r in page if r["tag_name"] == tag]
+              if not matches:
+                  return None
+              if len(matches) != 1 or not matches[0]["draft"]:
+                  raise SystemExit("Tag already published or ambiguous")
+              release = matches[0]
+              if release["author"]["login"] != "github-actions[bot]" or release["name"] != title:
+                  raise SystemExit("Refusing to modify a draft created outside the release workflow")
+              return release["id"]
+
+          def assets(release_id):
+              release = api(f"{releases}/{release_id}")
+              if release["tag_name"] != tag or not release["draft"]:
+                  raise SystemExit("Release is no longer the expected draft")
+              files = {a["name"]: a.get("digest") if a["state"] == "uploaded" else None
+                       for a in release["assets"]}
+              if len(files) != len(release["assets"]) or files.keys() - expected.keys():
+                  raise SystemExit("Unexpected assets in draft")
+              return files
+
+          release_id = find_draft()
+          if release_id is None:
+              subprocess.run(["gh", "release", "create", tag, "--verify-tag", "--draft",
+                              "--title", title, "--notes-file", "RELEASE-NOTES.md"], check=True)
+              release_id = find_draft()
+              if release_id is None:
+                  raise SystemExit("Could not find the new draft")
+          uploaded = assets(release_id)
+          pending = [name for name in names if uploaded.get(name) != expected[name]]
+          if pending:
+              subprocess.run(["gh", "release", "upload", tag, "--clobber", *pending], check=True)
+          if assets(release_id) != expected:
+              raise SystemExit("Draft assets do not match the verified build")
+          api(f"{releases}/{release_id}", "--method", "PATCH", "-F", "draft=false",
+              "-f", "make_latest=true", "-F", "body=@RELEASE-NOTES.md")
