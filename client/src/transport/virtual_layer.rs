@@ -662,6 +662,67 @@ mod tests {
         assert!(verify_packet_source(node_id(3), &packet).is_err());
     }
 
+    #[actix_rt::test]
+    async fn dispatch_checks_source_before_authentication_and_both_receive_paths() {
+        use crate::config::ClientBuilder;
+        use crate::transport::TransportLayer;
+        use std::time::Instant;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let config = ClientBuilder::from_url("udp://127.0.0.1:7477".parse().unwrap())
+            .build_config()
+            .await
+            .unwrap();
+        let local = config.node_id;
+        let layer = TransportLayer::new(Arc::new(config)).virtual_tcp;
+        let mut ingress = layer.net.ingress_receiver().unwrap();
+        let sender = node_id(1);
+        let identities: AuthenticatedIdentities = vec![sender].into();
+        let packet = |source, authenticated_identities| Forwarded {
+            transport: TransportType::Reliable,
+            node_id: sender,
+            authenticated_identities,
+            payload: ipv6_tcp_packet(source, local).into(),
+        };
+        // Check the device boundary too. A short test frame may be discarded by
+        // TCP even if dispatch incorrectly injected it into the interface.
+        let received_bytes = || {
+            let mut rx = layer.net.metrics().rx.short;
+            // Flush the current sampling window on a snapshot without sleeping.
+            rx.average(Instant::now() + Duration::from_secs(2));
+            rx.sum() as usize
+        };
+        let frame_size = ipv6_tcp_packet(sender, local).len();
+
+        for fast_lane in [false, true] {
+            assert_eq!(
+                layer.virtual_tcp_fast_lane.borrow().contains(&sender),
+                fast_lane
+            );
+            let before = layer.authenticated_nodes.borrow().clone();
+            let bytes = received_bytes();
+            layer.dispatch(packet(node_id(2), None)).await;
+            assert_eq!(*layer.authenticated_nodes.borrow(), before);
+            assert_eq!(
+                layer.virtual_tcp_fast_lane.borrow().contains(&sender),
+                fast_lane
+            );
+            assert_eq!(layer.resolve_node(sender).await.is_ok(), fast_lane);
+            assert_eq!(received_bytes(), bytes);
+            assert!(matches!(ingress.try_recv(), Err(TryRecvError::Empty)));
+
+            // The first valid packet registers the sender for the fast path.
+            layer
+                .dispatch(packet(sender, Some(identities.clone())))
+                .await;
+            assert_eq!(received_bytes(), bytes + frame_size);
+            assert_eq!(
+                layer.authenticated_nodes.borrow()[&sender].as_ref(),
+                Some(&identities)
+            );
+        }
+    }
+
     #[test]
     fn malformed_or_non_ipv6_packets_are_rejected() {
         let sender = node_id(1);
