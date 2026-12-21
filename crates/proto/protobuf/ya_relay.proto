@@ -117,6 +117,9 @@ message Request {
     message Register {
         /* Listening endpoints */
         repeated Endpoint endpoints = 1;
+        /* Encoded AlternativeAddresses. Check its size before decoding entries.
+           Missing leaves the record intact. A signed empty list withdraws it. */
+        optional bytes alternative_addresses = 2;
     }
 
     message Node {
@@ -124,6 +127,8 @@ message Request {
         bytes node_id = 1;
         /* Whether to include public key */
         bool public_key = 2;
+        /* Return only the address record and proofs for the owner and requested ID. */
+        bool alternative_addresses_only = 3;
     }
 
     message Slot {
@@ -176,6 +181,8 @@ message Response {
     message Register {
         /* Discovered endpoints */
         repeated Endpoint endpoints = 1;
+        /* Zero if no record was acknowledged, including on legacy relays. */
+        uint64 alternative_addresses_revision = 2;
     }
 
     /* Node information */
@@ -190,6 +197,8 @@ message Response {
         /* Proofs ordered identically to identities. Added for clients which
            independently authenticate aliases bound to the session key. */
         repeated bytes session_key_proofs = 8;
+        /* Encoded AlternativeAddresses, only for alternative_addresses_only. */
+        optional bytes alternative_addresses = 9;
     }
 
     /* Neighbourhood */
@@ -271,4 +280,17 @@ message Endpoint {
     Protocol protocol = 1;
     string address = 2;
     uint32 port = 3;
+}
+
+/* A transport-specific address, independent of the relay's UDP endpoints. */
+message AlternativeAddress {
+    string network = 1;
+    bytes address = 2;
+}
+
+/* Complete, ordered replacement signed by the default identity for its session key. */
+message AlternativeAddresses {
+    uint64 revision = 1;
+    repeated AlternativeAddress addresses = 2;
+    bytes signature = 3;
 }

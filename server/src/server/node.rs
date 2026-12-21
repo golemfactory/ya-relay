@@ -1,4 +1,4 @@
-use crate::server::state_decoder::decoder;
+use crate::server::state_decoder::{address_info, decoder};
 use crate::server::CompletionHandler;
 use crate::state::slot_manager::SlotManager;
 use crate::state::Clock;
@@ -121,6 +121,7 @@ impl NodeHandler {
         };
 
         let node = match self.session_manager.node_session(request_node_id) {
+            Some(it) if param.alternative_addresses_only => address_info(&it, request_node_id),
             Some(it) => decoder.to_node_info(&it, request_node_id, true),
             None => {
                 return Some((

@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+pub mod alternative_addresses;
 pub mod challenge;
 pub mod crypto;
 pub mod dispatch;
