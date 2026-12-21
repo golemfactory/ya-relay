@@ -213,6 +213,7 @@ fn main() -> Result<()> {
         let fnx: &str = file.file_name().unwrap().to_str().unwrap();
         let content_type = match file.extension().and_then(OsStr::to_str) {
             Some("html") => "text/html",
+            Some("css") => "text/css",
             Some("js") => "application/javascript",
             _ => "application/octet-stream",
         };
@@ -230,6 +231,9 @@ fn main() -> Result<()> {
             future::ready(
                     HttpResponse::Ok()
                         .append_header(http::header::ContentEncoding::Gzip)
+                        .insert_header((http::header::CONTENT_SECURITY_POLICY,
+                            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"))
+                        .insert_header((http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
                         .content_type("{content_type}")
                         .body(body),
                 )

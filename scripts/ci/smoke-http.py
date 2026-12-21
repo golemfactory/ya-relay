@@ -47,6 +47,12 @@ def main():
         headers, body = fetch("/ui/")
         assert headers.get_content_type() == "text/html"
         assert b"<html" in body.lower(), "UI HTML is missing"
+        assert "default-src 'self'" in headers["Content-Security-Policy"]
+        assert b"https://" not in body and b"http://" not in body
+        for asset, mime in (("app.js", "application/javascript"), ("style.css", "text/css")):
+            assert f'"./{asset}"'.encode() in body
+            asset_headers, data = fetch("/ui/" + asset)
+            assert asset_headers.get_content_type() == mime and data
 
         headers, body = fetch("/metrics")
         assert headers.get_content_type() == "text/plain"
