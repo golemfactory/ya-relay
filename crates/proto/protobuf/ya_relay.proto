@@ -117,8 +117,9 @@ message Request {
     message Register {
         /* Listening endpoints */
         repeated Endpoint endpoints = 1;
-        /* Missing leaves the previous record intact. A signed empty list withdraws it. */
-        AlternativeAddresses alternative_addresses = 2;
+        /* Encoded AlternativeAddresses. Check its size before decoding entries.
+           Missing leaves the record intact. A signed empty list withdraws it. */
+        optional bytes alternative_addresses = 2;
     }
 
     message Node {
@@ -126,8 +127,8 @@ message Request {
         bytes node_id = 1;
         /* Whether to include public key */
         bool public_key = 2;
-        /* Opt in only for a single-node lookup, never for neighbourhoods. */
-        bool include_alternative_addresses = 3;
+        /* Return only the address record and proofs for the owner and requested ID. */
+        bool alternative_addresses_only = 3;
     }
 
     message Slot {
@@ -196,7 +197,8 @@ message Response {
         /* Proofs ordered identically to identities. Added for clients which
            independently authenticate aliases bound to the session key. */
         repeated bytes session_key_proofs = 8;
-        AlternativeAddresses alternative_addresses = 9;
+        /* Encoded AlternativeAddresses, only for alternative_addresses_only. */
+        optional bytes alternative_addresses = 9;
     }
 
     /* Neighbourhood */

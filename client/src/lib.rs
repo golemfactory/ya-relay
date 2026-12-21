@@ -29,6 +29,10 @@ pub mod testing;
 /// Provides a unified interface to the various model types used in `ya_relay`.
 pub mod model {
     #[doc(inline)]
+    pub use ya_relay_core::alternative_addresses::{
+        MAX_ADDRESSES, MAX_ADDRESS_BYTES, MAX_ENTRIES_BYTES,
+    };
+    #[doc(inline)]
     pub use ya_relay_core::NodeId;
     #[doc(inline)]
     pub use ya_relay_proto::proto::response::Node;

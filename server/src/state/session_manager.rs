@@ -273,27 +273,27 @@ struct SessionData {
 impl Session {
     /// UDP retries may arrive after an update or a withdrawal. Keep the revision
     /// even when the list is empty, and never replace it with an older one.
-    pub(crate) fn update_addresses(
-        &self,
-        record: &AlternativeAddresses,
-    ) -> Result<u64, StatusCode> {
+    pub(crate) fn update_addresses(&self, bytes: &[u8]) -> Result<u64, StatusCode> {
+        use ya_relay_core::alternative_addresses;
         let (key, _) = self.session_key.as_ref().ok_or(StatusCode::BadRequest)?;
-        ya_relay_core::alternative_addresses::verify(record, key, self.node_id)
+        let record = alternative_addresses::decode(bytes).map_err(|_| StatusCode::BadRequest)?;
+        alternative_addresses::verify(&record, key, self.node_id)
             .map_err(|_| StatusCode::BadRequest)?;
 
         let mut current = self.alternative_addresses.lock();
         if let Some(previous) = current.as_deref() {
             if record.revision < previous.revision
-                || (record.revision == previous.revision && record != previous)
+                || (record.revision == previous.revision && &record != previous)
             {
                 return Err(StatusCode::Conflict);
             }
-            if record == previous {
+            if &record == previous {
                 return Ok(record.revision);
             }
         }
-        *current = Some(Box::new(record.clone()));
-        Ok(record.revision)
+        let revision = record.revision;
+        *current = Some(Box::new(record));
+        Ok(revision)
     }
 
     pub fn endpoint(&self) -> Option<Endpoint> {
@@ -901,7 +901,7 @@ mod tests {
     async fn address_updates_are_idempotent_and_cannot_undo_a_withdrawal() {
         use ya_relay_core::alternative_addresses::sign;
         use ya_relay_core::crypto::{FallbackCrypto, SessionCrypto};
-        use ya_relay_proto::proto::AlternativeAddress;
+        use ya_relay_proto::proto::{AlternativeAddress, Message};
 
         let secret = ya_relay_core::key::generate();
         let owner = Identity::from(secret.public());
@@ -925,24 +925,32 @@ mod tests {
             )
             .ok()
             .unwrap();
-        assert_eq!(session.update_addresses(&first), Ok(1));
-        assert_eq!(session.update_addresses(&first), Ok(1));
+        let encoded = first.encode_to_vec();
+        assert_eq!(session.update_addresses(&encoded), Ok(1));
+        assert_eq!(session.update_addresses(&encoded), Ok(1));
         assert_eq!(
-            session.update_addresses(&conflicting),
+            session.update_addresses(&conflicting.encode_to_vec()),
             Err(StatusCode::Conflict)
         );
         let mut invalid = clear.clone();
         invalid.signature.clear();
         assert_eq!(
-            session.update_addresses(&invalid),
+            session.update_addresses(&invalid.encode_to_vec()),
+            Err(StatusCode::BadRequest)
+        );
+        assert_eq!(
+            session.update_addresses(&[0; 1024]),
             Err(StatusCode::BadRequest)
         );
         assert_eq!(
             session.alternative_addresses.lock().as_deref(),
             Some(&first)
         );
-        assert_eq!(session.update_addresses(&clear), Ok(2));
-        assert_eq!(session.update_addresses(&first), Err(StatusCode::Conflict));
+        assert_eq!(session.update_addresses(&clear.encode_to_vec()), Ok(2));
+        assert_eq!(
+            session.update_addresses(&encoded),
+            Err(StatusCode::Conflict)
+        );
         assert_eq!(
             session.alternative_addresses.lock().as_deref(),
             Some(&clear)

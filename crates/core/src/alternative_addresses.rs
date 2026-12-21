@@ -9,9 +9,32 @@ use sha2::Sha256;
 use std::convert::TryFrom;
 use ya_relay_proto::proto::{response, AlternativeAddress, AlternativeAddresses, Message};
 
-// Bound both work and memory per session and leave room for identity proofs in UDP replies.
-const MAX_ADDRESSES: usize = 8;
-const MAX_ADDRESS_BYTES: usize = 512;
+/// Maximum number of entries in one session, across all transports.
+pub const MAX_ADDRESSES: usize = 8;
+/// Maximum size of a single transport payload, excluding its network name.
+pub const MAX_ADDRESS_BYTES: usize = 256;
+/// Size of the full encoded list, including names, field tags and lengths.
+pub const MAX_ENTRIES_BYTES: usize = 512;
+
+// A u64 revision needs at most 11 bytes including its tag. The signature
+// needs one tag and one length byte in addition to the signature itself.
+const MAX_RECORD_BYTES: usize = MAX_ENTRIES_BYTES + 11 + 2 + challenge::SIGNATURE_SIZE;
+
+/// Bound the input before prost expands the repeated field. The caller must
+/// still verify the signature, session binding and entry limits with `verify`.
+pub fn decode(bytes: &[u8]) -> Result<AlternativeAddresses> {
+    ensure!(bytes.len() <= MAX_RECORD_BYTES, "address record too large");
+    let record = AlternativeAddresses::decode(bytes)?;
+    ensure!(
+        record.addresses.len() <= MAX_ADDRESSES,
+        "too many addresses"
+    );
+    ensure!(
+        record.signature.len() == challenge::SIGNATURE_SIZE,
+        "invalid address signature length"
+    );
+    Ok(record)
+}
 
 fn digest(record: &AlternativeAddresses, session_key: &PublicKey) -> Result<[u8; 32]> {
     ensure!(record.revision > 0, "missing address revision");
@@ -19,14 +42,15 @@ fn digest(record: &AlternativeAddresses, session_key: &PublicKey) -> Result<[u8;
         record.addresses.len() <= MAX_ADDRESSES,
         "too many addresses"
     );
+    ensure!(
+        record.entries_encoded_len() <= MAX_ENTRIES_BYTES,
+        "alternative addresses too large"
+    );
     let mut hash = Sha256::new();
     hash.update(b"ya-relay/alternative-addresses/v1\0");
     hash.update(session_key.bytes());
     hash.update(record.revision.to_be_bytes());
-    let mut size = 0;
     for entry in &record.addresses {
-        size += entry.encoded_len();
-        ensure!(size <= MAX_ADDRESS_BYTES, "alternative addresses too large");
         let network = entry.network.as_bytes();
         ensure!(
             (1..=32).contains(&network.len())
@@ -37,6 +61,10 @@ fn digest(record: &AlternativeAddresses, session_key: &PublicKey) -> Result<[u8;
             "invalid network name"
         );
         ensure!(!entry.address.is_empty(), "empty alternative address");
+        ensure!(
+            entry.address.len() <= MAX_ADDRESS_BYTES,
+            "alternative address too large"
+        );
         if entry.network == "iroh" {
             ensure!(
                 entry.iroh_endpoint_id().is_some(),
@@ -79,9 +107,14 @@ pub fn verify(record: &AlternativeAddresses, session_key: &PublicKey, owner: Nod
 /// Validate the requested identity (including aliases) and the publisher before
 /// returning any address. Legacy relays and unpublished nodes have no record.
 pub fn from_node(mut node: response::Node, requested: NodeId) -> Result<Vec<AlternativeAddress>> {
-    let Some(record) = node.alternative_addresses.take() else {
+    let Some(bytes) = node.alternative_addresses.take() else {
         return Ok(Vec::new());
     };
+    let record = decode(&bytes)?;
+    ensure!(
+        node.identities.len() <= 2,
+        "unexpected identities in address response"
+    );
     // Only the identities and their proofs are relevant here. An unknown
     // endpoint protocol must not prevent discovery on a different network.
     node.endpoints.clear();
@@ -127,7 +160,11 @@ mod tests {
             }],
             session_pub_key: proof.session_pub_key,
             session_key_proofs: proof.session_sign,
-            alternative_addresses: Some(sign(addresses.clone(), 1, &key, &signer).await?),
+            alternative_addresses: Some(
+                sign(addresses.clone(), 1, &key, &signer)
+                    .await?
+                    .encode_to_vec(),
+            ),
             ..Default::default()
         };
         assert_eq!(from_node(node.clone(), alias.node_id)?, addresses);
@@ -156,6 +193,37 @@ mod tests {
         record.addresses.clear();
         assert!(verify(&record, &key, owner).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn exact_count_and_byte_limits_are_inclusive() {
+        let key = SessionCrypto::generate().unwrap().pub_key();
+        let entry = |len| AlternativeAddress {
+            network: "x".into(),
+            address: vec![1; len],
+        };
+        let mut record = AlternativeAddresses {
+            revision: u64::MAX,
+            addresses: vec![entry(MAX_ADDRESS_BYTES)],
+            signature: vec![1; challenge::SIGNATURE_SIZE],
+        };
+        assert!(digest(&record, &key).is_ok());
+        record.addresses[0].address.push(1);
+        assert!(digest(&record, &key).is_err());
+
+        record.addresses = vec![entry(57); MAX_ADDRESSES];
+        assert_eq!(record.entries_encoded_len(), MAX_ENTRIES_BYTES);
+        assert_eq!(record.encoded_len(), MAX_RECORD_BYTES);
+        assert!(digest(&record, &key).is_ok());
+        assert_eq!(decode(&record.encode_to_vec()).unwrap(), record);
+        record.addresses[0].address.push(1);
+        assert!(digest(&record, &key).is_err());
+        assert!(decode(&record.encode_to_vec()).is_err());
+
+        record.addresses = vec![entry(1); MAX_ADDRESSES + 1];
+        assert!(decode(&record.encode_to_vec()).is_err());
+        record.addresses = vec![entry(MAX_RECORD_BYTES)];
+        assert!(decode(&record.encode_to_vec()).is_err());
     }
 
     #[test]

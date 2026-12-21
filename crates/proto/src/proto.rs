@@ -31,6 +31,13 @@ static REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 pub type RequestId = u64;
 pub type SlotId = u32;
 
+impl AlternativeAddresses {
+    /// Wire size of the complete repeated field, including each tag and length.
+    pub fn entries_encoded_len(&self) -> usize {
+        prost::encoding::message::encoded_len_repeated(2, &self.addresses)
+    }
+}
+
 impl AlternativeAddress {
     /// An Iroh endpoint ID in its raw 32-byte representation.
     pub fn iroh(endpoint_id: [u8; 32]) -> Self {
@@ -432,11 +439,14 @@ mod tests {
                 port: 7477,
                 protocol: 17,
             }],
-            alternative_addresses: Some(AlternativeAddresses {
-                revision: 1,
-                addresses: vec![AlternativeAddress::iroh([7; 32])],
-                signature: vec![1; 65],
-            }),
+            alternative_addresses: Some(
+                AlternativeAddresses {
+                    revision: 1,
+                    addresses: vec![AlternativeAddress::iroh([7; 32])],
+                    signature: vec![1; 65],
+                }
+                .encode_to_vec(),
+            ),
         };
         let old = LegacyRegister::decode(register.encode_to_vec().as_slice()).unwrap();
         assert_eq!(old.endpoints, register.endpoints);
@@ -452,13 +462,13 @@ mod tests {
         let lookup = request::Node {
             node_id: vec![4; 20],
             public_key: true,
-            include_alternative_addresses: true,
+            alternative_addresses_only: true,
         };
         let old = LegacyNodeRequest::decode(lookup.encode_to_vec().as_slice()).unwrap();
         assert_eq!(old.node_id, lookup.node_id);
         assert!(old.public_key);
         let plain = request::Node::decode(old.encode_to_vec().as_slice()).unwrap();
-        assert!(!plain.include_alternative_addresses);
+        assert!(!plain.alternative_addresses_only);
         assert_eq!(plain.encode_to_vec(), old.encode_to_vec());
     }
 

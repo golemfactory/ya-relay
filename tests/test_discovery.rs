@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
-use ya_relay_client::model::{AlternativeAddress, IROH_TICKET_V1};
+use ya_relay_client::model::{AlternativeAddress, IROH_TICKET_V1, MAX_ADDRESS_BYTES};
 use ya_relay_client::{ClientBuilder, FailFast};
 use ya_relay_core::crypto::{CryptoProvider, FallbackCryptoProvider};
 use ya_relay_core::key::generate;
@@ -50,7 +50,12 @@ async fn client_updates_one_network_without_losing_other_addresses() -> anyhow::
     assert_eq!(published.len(), 2);
     assert_eq!(other.local_alternative_addresses(), published);
     assert!(other.set_alternative_address("other.v1", []).await.is_err());
+    assert!(other
+        .set_alternative_address("other.v1", [0; MAX_ADDRESS_BYTES + 1])
+        .await
+        .is_err());
     assert_eq!(publisher.local_alternative_addresses(), published);
+    assert_eq!(reader.find_alternative_addresses(id).await?, published);
 
     assert!(other.set_alternative_address("other.v1", [9]).await?);
     assert_eq!(

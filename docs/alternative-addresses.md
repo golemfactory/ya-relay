@@ -59,8 +59,7 @@ existing relay client. Discard invalid records and never dial an unverified hint
 - `set_alternative_addresses(entries)` replaces the entire ordered list.
   Pass `vec![]` to withdraw all addresses. An entry contains a network
   name matching `[a-z][a-z0-9.-]{0,31}` and nonempty transport-specific bytes.
-  Ignore unknown networks. Up to eight entries are allowed, with a combined
-  protobuf size of 512 bytes for the individual entry messages.
+  Ignore unknown networks. All networks share the limits below.
 - `local_alternative_addresses()` reads the last signed list without a network
   request. It can include an update that the relay has yet to acknowledge.
   `find_alternative_addresses(peer)` fetches the verified list from the relay.
@@ -76,9 +75,32 @@ existing relay client. Discard invalid records and never dial an unverified hint
   sessions after a restart, publish again or reconnect to restore the list.
 - `Request.Register` field 2 carries a signed record. An absent field leaves
   an existing record intact. `Response.Register` field 2 acknowledges the
-  revision. Only a `Request.Node` with field 3 set receives field 9 of
-  `Response.Node`. Regular node, slot and neighbourhood lookups stay small.
+  revision. Setting field 3 of `Request.Node` asks for the signed record
+  (field 9 of `Response.Node`) and just the proofs needed to verify it.
+  Regular node, slot and neighbourhood lookups keep their existing behavior.
   Alternative addresses never enter the UDP endpoint list or IP checker.
+
+## Size limits
+
+The publisher, relay and reader enforce the same limits per session. The
+constants are available in `ya_relay_client::model`.
+
+| Limit | Maximum | What counts |
+|---|---:|---|
+| `MAX_ADDRESSES` | 8 | Entries across all networks, including repeated network names |
+| `MAX_ADDRESS_BYTES` | 256 bytes | One binary address or ticket |
+| `MAX_ENTRIES_BYTES` | 512 bytes | Complete protobuf list, including network names, field tags and lengths |
+
+If a ticket exceeds the limit, select fewer public paths and encode it again.
+An invalid update leaves the last valid record in place. The relay never
+truncates a signed record.
+
+The outer packet carries `AlternativeAddresses` as a byte string. Before
+decoding the repeated entries, the relay and reader reject records over 590
+bytes. This budget includes the entry messages, their tags and lengths, the
+revision and the signature. The relay sends only the default identity and,
+for an alias lookup, the requested alias with their session key proofs.
+Other aliases and UDP endpoint metadata do not increase the reply size.
 
 ## Signature and ordering
 
