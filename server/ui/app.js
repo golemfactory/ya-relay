@@ -77,8 +77,8 @@ class AppElement extends LitElement {
 
   async refreshStatus() {
     let r = await fetch("/status");
-    let { nodes, sessions } = await r.json();
-    this._metrics = { nodes, sessions };
+    let { nodes, sessions, auth = false } = await r.json();
+    this._metrics = { nodes, sessions, auth };
   }
 
   async refreshNodes() {
@@ -111,7 +111,7 @@ class AppElement extends LitElement {
 
     const lastResponse = (sessions) => sessions.length == 0 ? 'N/A' : formatSeen(Math.max(... sessions.map((session) => parseSeen(session.seen))));
 
-    const peer = (sessions) => sessions.length == 0 ? "N/A" : sessions[0].peer;
+    const showPeer = this._metrics.auth;
 
     const addrStatus = (sessions) => sessions.length == 0 ? "" : sessions.reduce((v, s) => v || s.addrStatus.startsWith('valid('), false) ?
         html`<div class="align-middle"><span class="badge badge-success">✓</span></div>` : html``;
@@ -124,7 +124,7 @@ class AppElement extends LitElement {
                         <th>Node Id</th>
                         <th>Last Response</th>
                         <th>Session Count</th>
-                        <th>Peer</th>
+                        ${showPeer ? html`<th>Peer</th>` : null}
                         <th>Public IP</th>
                     </tr>
                     </thead>
@@ -134,7 +134,7 @@ class AppElement extends LitElement {
                                     <td>${node_id} <a href="#" class="btn btn-link">➡️<a/></td>
                                     <td>${lastResponse(sessions)}</td>
                                     <td>${sessions.length}</td>
-                                    <td>${peer(sessions)}</td>
+                                    ${showPeer ? html`<td>${sessions[0]?.peer ?? "N/A"}</td>` : null}
                                     <td>${addrStatus(sessions)}</td>
                         </tr>`)}    
                     </tbody>

@@ -21,8 +21,14 @@ mod ui {
     use ya_relay_core::NodeId;
     use ya_relay_server::{
         AddrStatus, NodeEvent, NodeSelector, ServerControl, SessionManager, SessionRef,
-        SessionWeakRef,
     };
+
+    // A cached response for a local caller must never reach a public viewer.
+    fn uncached_json(value: impl Serialize) -> HttpResponse {
+        HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .json(value)
+    }
 
     #[derive(Serialize)]
     struct Status {
@@ -41,7 +47,7 @@ mod ui {
         let nodes = sm.num_nodes();
         let auth = auth.map(|_| true);
 
-        web::Json(Status {
+        uncached_json(Status {
             sessions,
             nodes,
             auth,
@@ -76,22 +82,30 @@ mod ui {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct SessionInfo {
-        #[serde(skip_serializing_if = "String::is_empty")]
+        seen: String,
+        addr_status: String,
+        #[serde(flatten)]
+        local: Option<LocalSessionInfo>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LocalSessionInfo {
         session_id: String,
         peer: SocketAddr,
-        seen: String,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         supported_encryptions: Vec<String>,
-        addr_status: String,
     }
 
     impl SessionInfo {
-        fn from_ref(session_ref: Option<SessionRef>) -> Option<Self> {
+        fn from_ref(session_ref: Option<SessionRef>, auth: Option<&Authorization>) -> Option<Self> {
             session_ref.map(|session_ref| SessionInfo {
-                session_id: session_ref.session_id.to_string(),
-                peer: session_ref.peer,
+                local: auth.map(|_| LocalSessionInfo {
+                    session_id: session_ref.session_id.to_string(),
+                    peer: session_ref.peer,
+                    supported_encryptions: session_ref.supported_encryptions.clone(),
+                }),
                 seen: format!("{:?}", session_ref.ts.age()),
-                supported_encryptions: session_ref.supported_encryptions.clone(),
                 addr_status: match &*session_ref.addr_status.lock() {
                     AddrStatus::Unknown => "Unknown".to_owned(),
                     AddrStatus::Pending(ts) => format!("pending({:?})", ts.elapsed()),
@@ -99,17 +113,6 @@ mod ui {
                     AddrStatus::Valid(ts) => format!("valid({:?})", ts.elapsed()),
                 },
             })
-        }
-
-        fn from_ref_secure(session_ref: SessionWeakRef) -> Option<Self> {
-            match Self::from_ref(session_ref.upgrade()) {
-                Some(mut s) => {
-                    s.session_id = Default::default();
-                    s.supported_encryptions = Default::default();
-                    Some(s)
-                }
-                None => None,
-            }
         }
     }
 
@@ -128,36 +131,27 @@ mod ui {
             .nodes_for(selector, 50)
             .into_iter()
             .map(|(node_id, sessions)| {
-                (
-                    node_id,
-                    if auth.is_some() {
-                        sessions
-                            .into_iter()
-                            .map(|s| SessionInfo::from_ref(s.upgrade()))
-                            .collect()
-                    } else {
-                        sessions
-                            .into_iter()
-                            .map(SessionInfo::from_ref_secure)
-                            .collect()
-                    },
-                )
+                let sessions = sessions
+                    .into_iter()
+                    .map(|s| SessionInfo::from_ref(s.upgrade(), auth.as_ref()))
+                    .collect();
+                (node_id, sessions)
             })
             .collect();
 
-        Ok(web::Json(nodes))
+        Ok(uncached_json(nodes))
     }
 
     #[get("/sessions/{id}")]
     async fn session_get(
         sm: web::Data<Arc<SessionManager>>,
         query: web::Path<(String,)>,
-        _auth: Authorization,
+        auth: Authorization,
     ) -> impl Responder {
         let session_id =
             SessionId::try_from(query.0.as_str()).map_err(actix_web::error::ErrorBadRequest)?;
-        let session_info = SessionInfo::from_ref(sm.session(&session_id));
-        Ok::<_, actix_web::Error>(web::Json(session_info))
+        let session_info = SessionInfo::from_ref(sm.session(&session_id), Some(&auth));
+        Ok::<_, actix_web::Error>(uncached_json(session_info))
     }
 
     #[delete("/sessions/{id}")]
@@ -253,33 +247,111 @@ mod ui {
 
     #[cfg(test)]
     mod tests {
-        use super::Authorization;
-        use actix_web::{dev::Payload, http::header, test::TestRequest, FromRequest};
+        use super::*;
+        use actix_web::{http::StatusCode, test, test::TestRequest, App};
+        use ya_relay_server::Clock;
 
-        #[actix_rt::test]
-        async fn authorization_ignores_spoofed_forwarded_headers() {
-            let request = TestRequest::default()
-                .peer_addr("198.51.100.10:1234".parse().unwrap())
-                .insert_header((header::FORWARDED, "for=127.0.0.1"))
-                .insert_header((header::X_FORWARDED_FOR, "127.0.0.1"))
-                .to_http_request();
-            let mut payload = Payload::None;
-
-            assert!(Authorization::from_request(&request, &mut payload)
-                .await
-                .is_err());
+        fn session_manager() -> (Arc<SessionManager>, SessionRef) {
+            let sm = SessionManager::new();
+            let session = sm
+                .new_session(
+                    &Clock::now(),
+                    SessionId::generate(),
+                    "192.0.2.42:5678".parse().unwrap(),
+                    NodeId::from([42; 20]),
+                    vec![],
+                    vec!["test-cipher".into()],
+                    None,
+                )
+                .ok()
+                .unwrap();
+            sm.link_session(session.node_id, &session);
+            (sm, session)
         }
 
         #[actix_rt::test]
-        async fn authorization_accepts_loopback_peer() {
-            let request = TestRequest::default()
-                .peer_addr("[::1]:1234".parse().unwrap())
-                .to_http_request();
-            let mut payload = Payload::None;
+        async fn public_ui_only_returns_public_session_fields() {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct PublicSession {
+                seen: String,
+                addr_status: String,
+            }
 
-            assert!(Authorization::from_request(&request, &mut payload)
-                .await
-                .is_ok());
+            let (sm, session) = session_manager();
+            let app = test::init_service(
+                App::new()
+                    .app_data(web::Data::new(sm))
+                    .service(scope())
+                    .service(events)
+                    .service(nodes_list_prefix)
+                    .service(session_get),
+            )
+            .await;
+            let remote = "198.51.100.10:1234".parse().unwrap();
+            for path in ["/ui/", "/events"] {
+                let req = TestRequest::get().uri(path).peer_addr(remote).to_request();
+                assert_eq!(test::call_service(&app, req).await.status(), StatusCode::OK);
+            }
+            for request in [
+                TestRequest::get(),
+                TestRequest::get().peer_addr(remote),
+                TestRequest::get()
+                    .peer_addr(remote)
+                    .insert_header((header::FORWARDED, "for=127.0.0.1"))
+                    .insert_header((header::X_FORWARDED_FOR, "127.0.0.1")),
+            ] {
+                let response =
+                    test::call_service(&app, request.uri("/nodes/all").to_request()).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let nodes: HashMap<NodeId, Vec<PublicSession>> =
+                    test::read_body_json(response).await;
+                let info = &nodes[&session.node_id][0];
+                assert!(!info.seen.is_empty());
+                assert_eq!(info.addr_status, "Unknown");
+            }
+            let req = TestRequest::get()
+                .uri(&format!("/sessions/{}", session.session_id))
+                .peer_addr(remote)
+                .to_request();
+            assert_eq!(
+                test::call_service(&app, req).await.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+
+        #[actix_rt::test]
+        async fn loopback_clients_see_peer_addresses() {
+            let (sm, session) = session_manager();
+            let app = test::init_service(
+                App::new()
+                    .app_data(web::Data::new(sm))
+                    .service(nodes_list_prefix)
+                    .service(session_get),
+            )
+            .await;
+            for peer in ["127.0.0.1:1234", "[::1]:1234"] {
+                for path in [
+                    "/nodes/all".to_string(),
+                    format!("/sessions/{}", session.session_id),
+                ] {
+                    let req = TestRequest::get()
+                        .uri(&path)
+                        .peer_addr(peer.parse().unwrap())
+                        .to_request();
+                    let response = test::call_service(&app, req).await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(
+                        response.headers().get(header::CACHE_CONTROL).unwrap(),
+                        "no-store"
+                    );
+                    let body = test::read_body(response).await;
+                    let json = std::str::from_utf8(&body).unwrap();
+                    assert!(json.contains(&session.peer.to_string()));
+                    assert!(json.contains(&session.session_id.to_string()));
+                    assert!(json.contains("test-cipher"));
+                }
+            }
         }
     }
 }
