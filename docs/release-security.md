@@ -1,19 +1,26 @@
 # Release security
 
 Release binaries are built only in GitHub Actions. The release workflow uses fresh
-GitHub-hosted runners with Debian 13 (trixie) containers pinned by digest,
+GitHub-hosted runners with Debian 13.7 (trixie) containers pinned by digest,
 separate Cargo/Rust/build directories, full commit SHA
 references for actions and the committed dependency lockfile. It does not restore
 or save build/tool caches. Build jobs use `cargo fetch --locked`, followed by
 `cargo build --frozen`; offline Cargo prevents additional Cargo downloads during
 compilation, but is not an operating-system network sandbox for build scripts.
 
-Two independent build jobs must produce byte-identical binaries and Debian
-packages. CI installs and smoke-tests the generated glibc package in a separate
-Debian 13 container. The production feature set is explicitly `ui,metrics`; the
-installed package must serve the UI, status, Prometheus metrics and SSE endpoints.
-Runtime dependencies are generated using `dpkg-shlibdeps`.
-A separate job attests their checksums. A final job uploads every asset
+Two independent build jobs must produce byte-identical binaries, Debian
+packages, tar archives and Packslip manifests. CI installs and smoke-tests the
+generated glibc package in a separate Debian 13.7 container. The production
+features are `metrics,ui,small`. The installed package must serve the UI,
+status, Prometheus metrics and SSE endpoints.
+Runtime dependencies are generated using `dpkg-shlibdeps`. The Packslip
+manifest names the Linux x86-64 GNU archive and the highest GLIBC symbol
+version required by its executable. CI verifies the archive with a disposable
+test key. It discards the key and test signature.
+
+On a release tag, a separate job attests the checksums. A read-only job with
+OIDC access signs the Packslip manifest and links the archive's provenance.
+Only the final job has permission to upload release assets. It uploads every asset
 to a draft release before publishing it. The repository enables release
 immutability, so future published releases and their assets cannot be replaced.
 These controls establish artifact provenance and detect build differences; they
@@ -47,7 +54,7 @@ to suspect workflow runs as part of incident response.
 2. Let CI test the changes and perform both clean candidate builds. Obtain the
    required independent review and merge into `main`.
 3. Create `vVERSION` at the reviewed main commit. The tag starts a new pair of
-   clean builds. Publication waits for their reproducibility check and attestation.
+   clean builds. Publication waits for reproducibility, attestation and Packslip signing.
 4. Verify the published assets against their checksums, provenance and expected
    commit. Do not treat a checksum downloaded with an unverified binary as proof
    of trusted origin.
