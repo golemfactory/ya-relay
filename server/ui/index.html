@@ -1,21 +1,50 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="X-UA-Compatible" content="ie=edge">
-    <title></title>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.3.1/dist/css/bootstrap.min.css" integrity="sha384-ggOyR0iXCbMQv3Xipma34MD+dH/1fQ784/j6cY/iJTQUOhcWr7x9JvoRxT2MZw1T" crossorigin="anonymous">
-    <script type="importmap">
-        {
-            "imports": {
-                "lit": "https://unpkg.com/lit-element@3/lit-element.js?module"
-            }
-        }
-    </script>
-    <script type="module" src="app.js"></script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Connected nodes · YA Relay</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
 </head>
-<body class="d-flex flex-column h-100">
-<x-app></x-app>
+<body>
+  <header>
+    <strong>YA Relay</strong>
+    <span id="access"></span>
+  </header>
+  <main>
+    <div class="toolbar">
+      <h1>Connected nodes</h1>
+      <button id="refresh">Refresh</button>
+    </div>
+    <p id="counts" role="status">Loading…</p>
+    <p id="error" role="alert" hidden></p>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Node ID</th>
+            <th>Last response</th>
+            <th>Sessions</th>
+            <th id="peer" hidden>Peer</th>
+            <th>Reachable</th>
+          </tr>
+        </thead>
+        <tbody id="nodes"></tbody>
+      </table>
+    </div>
+    <button id="more" hidden>More nodes</button>
+  </main>
+  <template id="session">
+    <section>
+      <div>
+        <strong class="address"></strong>
+        <code></code>
+        <span class="status" role="status"></span>
+      </div>
+      <button class="check">Recheck IP</button>
+      <button class="kick">Disconnect</button>
+    </section>
+  </template>
 </body>
 </html>

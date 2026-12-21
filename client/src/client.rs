@@ -27,7 +27,7 @@ pub use crate::transport::{ForwardReceiver, TransportLayer};
 
 use crate::direct_session::DirectSession;
 use crate::metrics::ChannelMetrics;
-use crate::model::NodeId;
+use crate::model::{AlternativeAddress, NodeId};
 pub use ya_relay_core::server_session::TransportType;
 
 /// A Hybrid NET client that handles connections, sessions and relay operations.
@@ -173,6 +173,96 @@ impl Client {
     pub async fn find_node(&self, node_id: NodeId) -> anyhow::Result<crate::model::Node> {
         let session = self.transport.session_layer.server_session().await?;
         session.raw.find_node(node_id).await
+    }
+
+    /// Replace the addresses advertised for this client and its aliases. Pass
+    /// an empty list to withdraw them. A valid signed update is retained for
+    /// reconnects even if the relay is offline. Returns false on legacy relays.
+    pub async fn set_alternative_addresses(
+        &self,
+        addresses: Vec<AlternativeAddress>,
+    ) -> anyhow::Result<bool> {
+        self.transport
+            .session_layer
+            .update_alternative_addresses(|_| addresses)
+            .await
+    }
+
+    /// Publish one address for `network`, replacing all its previous entries.
+    /// Other networks keep their addresses and order. Returns false on legacy
+    /// relays. For Iroh, pass [`crate::model::IROH_TICKET_V1`] and the encoded
+    /// ticket bytes. Only publish addresses intended for public discovery.
+    pub async fn set_alternative_address(
+        &self,
+        network: &str,
+        address: impl Into<Vec<u8>>,
+    ) -> anyhow::Result<bool> {
+        let entry = AlternativeAddress {
+            network: network.to_owned(),
+            address: address.into(),
+        };
+        self.transport
+            .session_layer
+            .update_alternative_addresses(|current| {
+                let mut addresses = current.to_vec();
+                let index = addresses
+                    .iter()
+                    .position(|a| a.network == network)
+                    .unwrap_or(addresses.len());
+                addresses.retain(|a| a.network != network);
+                addresses.insert(index, entry);
+                addresses
+            })
+            .await
+    }
+
+    /// Withdraw this network's addresses without affecting other transports.
+    /// Returns false on legacy relays.
+    pub async fn remove_alternative_address(&self, network: &str) -> anyhow::Result<bool> {
+        self.transport
+            .session_layer
+            .update_alternative_addresses(|current| {
+                current
+                    .iter()
+                    .filter(|a| a.network != network)
+                    .cloned()
+                    .collect()
+            })
+            .await
+    }
+
+    /// Last locally signed list, shared by all clones and used on reconnect.
+    /// This does not query the relay or imply that it acknowledged the list.
+    pub fn local_alternative_addresses(&self) -> Vec<AlternativeAddress> {
+        self.transport.session_layer.local_alternative_addresses()
+    }
+
+    /// Look up signed transport hints without opening a session to the peer.
+    /// Returns an empty list for legacy relays and unpublished nodes. The
+    /// caller still needs to authenticate the peer on the chosen transport.
+    pub async fn find_alternative_addresses(
+        &self,
+        node_id: NodeId,
+    ) -> anyhow::Result<Vec<AlternativeAddress>> {
+        let session = self.transport.session_layer.server_session().await?;
+        let node = session.raw.lookup_node(node_id, true).await?;
+        ya_relay_core::alternative_addresses::from_node(node, node_id)
+    }
+
+    /// Fetch and verify the peer's signed list, then return the first matching
+    /// address. Returns `None` if the network is absent or the relay is legacy.
+    /// Decode the returned bytes with the selected transport's codec.
+    pub async fn find_alternative_address(
+        &self,
+        node_id: NodeId,
+        network: &str,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self
+            .find_alternative_addresses(node_id)
+            .await?
+            .into_iter()
+            .find(|entry| entry.network == network)
+            .map(|entry| entry.address))
     }
 
     /// Returns a vector of all currently opened sockets.

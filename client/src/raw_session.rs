@@ -13,7 +13,7 @@ use crate::error::RequestError;
 use ya_relay_core::server_session::SessionId;
 use ya_relay_core::udp_stream::OutStream;
 use ya_relay_core::NodeId;
-use ya_relay_proto::proto::{RequestId, SlotId};
+use ya_relay_proto::proto::{Message, RequestId, SlotId};
 use ya_relay_proto::{codec, proto};
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(3000);
@@ -87,11 +87,24 @@ impl RawSession {
         &self,
         endpoints: Vec<proto::Endpoint>,
     ) -> Result<Vec<proto::Endpoint>, RequestError> {
+        Ok(self.register(endpoints, None).await?.endpoints)
+    }
+
+    pub(crate) async fn register(
+        &self,
+        endpoints: Vec<proto::Endpoint>,
+        alternative_addresses: Option<proto::AlternativeAddresses>,
+    ) -> Result<proto::response::Register, RequestError> {
         log::info!("Registering endpoints on {}.", self.remote);
 
         let response = self
             .request::<proto::response::Register>(
-                proto::request::Register { endpoints }.into(),
+                proto::request::Register {
+                    endpoints,
+                    alternative_addresses: alternative_addresses
+                        .map(|record| record.encode_to_vec()),
+                }
+                .into(),
                 self.id.to_vec(),
                 DEFAULT_REQUEST_TIMEOUT,
             )
@@ -100,10 +113,18 @@ impl RawSession {
 
         log::info!("Endpoints registration finished on {}.", self.remote);
 
-        Ok(response.endpoints)
+        Ok(response)
     }
 
     pub async fn find_node(&self, node_id: NodeId) -> anyhow::Result<proto::response::Node> {
+        self.lookup_node(node_id, false).await
+    }
+
+    pub(crate) async fn lookup_node(
+        &self,
+        node_id: NodeId,
+        alternative_addresses_only: bool,
+    ) -> anyhow::Result<proto::response::Node> {
         log::debug!(
             "Finding Node info [{}], using session {} ({}).",
             node_id,
@@ -114,6 +135,7 @@ impl RawSession {
         let packet = proto::request::Node {
             node_id: node_id.into_array().to_vec(),
             public_key: true,
+            alternative_addresses_only,
         };
         self.find_node_by(packet).await
     }

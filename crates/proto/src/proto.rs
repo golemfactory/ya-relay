@@ -31,6 +31,32 @@ static REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 pub type RequestId = u64;
 pub type SlotId = u32;
 
+impl AlternativeAddresses {
+    /// Wire size of the complete repeated field, including each tag and length.
+    pub fn entries_encoded_len(&self) -> usize {
+        prost::encoding::message::encoded_len_repeated(2, &self.addresses)
+    }
+}
+
+impl AlternativeAddress {
+    /// An Iroh endpoint ID in its raw 32-byte representation.
+    pub fn iroh(endpoint_id: [u8; 32]) -> Self {
+        Self {
+            network: "iroh".into(),
+            address: endpoint_id.to_vec(),
+        }
+    }
+
+    /// The caller must parse the public key with Iroh before dialing it.
+    pub fn iroh_endpoint_id(&self) -> Option<[u8; 32]> {
+        if self.network == "iroh" {
+            <[u8; 32]>::try_from(self.address.as_slice()).ok()
+        } else {
+            None
+        }
+    }
+}
+
 pub fn is_direct_message(slot: SlotId) -> bool {
     slot == FORWARD_SLOT_ID
 }
@@ -386,6 +412,65 @@ mod tests {
     use bytes::BytesMut;
 
     use super::{Forward, Payload, ENCRYPTION_SYNC_FLAG};
+
+    #[test]
+    fn legacy_register_and_node_messages_ignore_alternative_addresses() {
+        use super::{
+            request, response, AlternativeAddress, AlternativeAddresses, Endpoint, Message,
+        };
+
+        // Field 1 was the entire Register message in both directions in 0.3.1.
+        #[derive(Clone, PartialEq, Message)]
+        struct LegacyRegister {
+            #[prost(message, repeated, tag = "1")]
+            endpoints: Vec<Endpoint>,
+        }
+        #[derive(Clone, PartialEq, Message)]
+        struct LegacyNodeRequest {
+            #[prost(bytes, tag = "1")]
+            node_id: Vec<u8>,
+            #[prost(bool, tag = "2")]
+            public_key: bool,
+        }
+
+        let register = request::Register {
+            endpoints: vec![Endpoint {
+                address: "127.0.0.1".into(),
+                port: 7477,
+                protocol: 17,
+            }],
+            alternative_addresses: Some(
+                AlternativeAddresses {
+                    revision: 1,
+                    addresses: vec![AlternativeAddress::iroh([7; 32])],
+                    signature: vec![1; 65],
+                }
+                .encode_to_vec(),
+            ),
+        };
+        let old = LegacyRegister::decode(register.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(old.endpoints, register.endpoints);
+        let bytes = old.encode_to_vec();
+        let reply = response::Register::decode(bytes.as_slice()).unwrap();
+        assert_eq!(reply.alternative_addresses_revision, 0);
+        assert_eq!(reply.encode_to_vec(), bytes);
+        assert!(request::Register::decode(bytes.as_slice())
+            .unwrap()
+            .alternative_addresses
+            .is_none());
+
+        let lookup = request::Node {
+            node_id: vec![4; 20],
+            public_key: true,
+            alternative_addresses_only: true,
+        };
+        let old = LegacyNodeRequest::decode(lookup.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(old.node_id, lookup.node_id);
+        assert!(old.public_key);
+        let plain = request::Node::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert!(!plain.alternative_addresses_only);
+        assert_eq!(plain.encode_to_vec(), old.encode_to_vec());
+    }
 
     #[test]
     fn encryption_sync_flag_round_trip() {

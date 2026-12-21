@@ -364,6 +364,7 @@ mod tests {
                         address: "1.2.3.4".to_string(),
                         port: 12345,
                     }],
+                    ..Default::default()
                 },
             )
             .into(),
@@ -378,6 +379,7 @@ mod tests {
                 request::Node {
                     node_id: Vec::new(),
                     public_key: true,
+                    ..Default::default()
                 },
             )
             .into(),
@@ -403,6 +405,7 @@ mod tests {
                 kind: Some(request::Kind::Node(request::Node {
                     node_id: Vec::new(),
                     public_key: true,
+                    ..Default::default()
                 })),
             })),
         });

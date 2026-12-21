@@ -181,8 +181,12 @@ fn main() -> Result<()> {
     )?;
     let base: &Path = "ui".as_ref();
 
-    for file in read_dir_recursive("ui")? {
-        let file = file?.path();
+    let mut files = read_dir_recursive("ui")?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>>>()?;
+    files.sort();
+
+    for file in files {
         let bytes = fs::read(&file)?;
         let mut compressor = GzEncoder::new(io::Cursor::new(bytes), Compression::best());
         let mut buffer = Vec::new();
@@ -209,6 +213,7 @@ fn main() -> Result<()> {
         let fnx: &str = file.file_name().unwrap().to_str().unwrap();
         let content_type = match file.extension().and_then(OsStr::to_str) {
             Some("html") => "text/html",
+            Some("css") => "text/css",
             Some("js") => "application/javascript",
             _ => "application/octet-stream",
         };
@@ -226,6 +231,9 @@ fn main() -> Result<()> {
             future::ready(
                     HttpResponse::Ok()
                         .append_header(http::header::ContentEncoding::Gzip)
+                        .insert_header((http::header::CONTENT_SECURITY_POLICY,
+                            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"))
+                        .insert_header((http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
                         .content_type("{content_type}")
                         .body(body),
                 )

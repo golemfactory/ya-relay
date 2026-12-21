@@ -9,6 +9,7 @@ pub mod udp_server;
 
 pub use state::control::ServerControl;
 pub use state::session_manager::*;
+pub use state::Clock;
 
 pub use config::Config;
 pub use server::{run, Server};

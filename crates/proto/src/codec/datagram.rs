@@ -125,6 +125,7 @@ mod tests {
                 request::Node {
                     node_id: Vec::new(),
                     public_key: true,
+                    ..Default::default()
                 },
             )
             .into(),
