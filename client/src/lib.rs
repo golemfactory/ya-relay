@@ -32,6 +32,12 @@ pub mod model {
     pub use ya_relay_core::NodeId;
     #[doc(inline)]
     pub use ya_relay_proto::proto::response::Node;
+    #[doc(inline)]
+    pub use ya_relay_proto::proto::AlternativeAddress;
+
+    /// Binary `iroh_tickets::endpoint::EndpointTicket` from `Ticket::encode_bytes`.
+    /// The separate `iroh` network carries only a 32-byte endpoint ID.
+    pub const IROH_TICKET_V1: &str = "iroh-ticket.v1";
 
     #[doc(inline)]
     pub use ya_relay_stack::{SocketDesc, SocketState};

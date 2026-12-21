@@ -121,7 +121,14 @@ impl NodeHandler {
         };
 
         let node = match self.session_manager.node_session(request_node_id) {
-            Some(it) => decoder.to_node_info(&it, request_node_id, true),
+            Some(it) => {
+                let mut node = decoder.to_node_info(&it, request_node_id, true);
+                if param.include_alternative_addresses {
+                    node.alternative_addresses =
+                        it.alternative_addresses.lock().as_deref().cloned();
+                }
+                node
+            }
             None => {
                 return Some((
                     self.ack.clone(),

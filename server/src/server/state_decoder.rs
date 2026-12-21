@@ -59,6 +59,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
             session_pub_key,
             session_key_proof,
             session_key_proofs,
+            alternative_addresses: None,
         }
     }
 }
@@ -99,6 +100,7 @@ mod tests {
             supported_encryptions: vec!["Aes256GcmSiv".to_owned()],
             addr_status: Mutex::new(AddrStatus::Unknown),
             session_key: Some((session_key, proofs)),
+            alternative_addresses: Default::default(),
         };
         let session_manager = SessionManager::new();
         let slot_manager = SlotManager::new();

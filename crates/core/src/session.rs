@@ -85,7 +85,11 @@ impl Session {
 
         let response = self
             .request::<proto::response::Register>(
-                proto::request::Register { endpoints }.into(),
+                proto::request::Register {
+                    endpoints,
+                    ..Default::default()
+                }
+                .into(),
                 self.id.to_vec(),
                 DEFAULT_REQUEST_TIMEOUT,
             )
@@ -107,6 +111,7 @@ impl Session {
         let packet = proto::request::Node {
             node_id: node_id.into_array().to_vec(),
             public_key: true,
+            ..Default::default()
         };
         self.find_node_by(packet).await
     }

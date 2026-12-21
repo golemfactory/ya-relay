@@ -214,7 +214,7 @@ pub fn recover_default_node_id(request: &proto::request::Session) -> anyhow::Res
     }
 }
 
-fn sign<'a>(
+pub(crate) fn sign<'a>(
     message: &'a [u8],
     crypto: &impl Crypto,
 ) -> LocalBoxFuture<'a, anyhow::Result<Vec<u8>>> {
@@ -230,7 +230,7 @@ fn sign<'a>(
         .boxed_local()
 }
 
-fn recover(sig: &[u8], message: &[u8]) -> anyhow::Result<PublicKey> {
+pub(crate) fn recover(sig: &[u8], message: &[u8]) -> anyhow::Result<PublicKey> {
     let len = sig.len();
     if len != SIGNATURE_SIZE {
         anyhow::bail!(

@@ -85,11 +85,11 @@ impl RegisterHandler {
         src: SocketAddr,
         request_id: u64,
         session_id: SessionId,
-        _register: &request::Register,
+        register: &request::Register,
     ) -> Option<(CompletionHandler, Packet)> {
         let session_ref = match self.session_manager.session(&session_id) {
-            Some(session_ref) => session_ref,
-            None => {
+            Some(session_ref) if session_ref.peer == src => session_ref,
+            _ => {
                 log::debug!(target: "request::register", "[{src}] session not found {session_id}");
                 self.metrics.error.increment(1);
                 return Some((
@@ -103,8 +103,42 @@ impl RegisterHandler {
                 ));
             }
         };
+        let revision = match &register.alternative_addresses {
+            None => 0,
+            Some(record) => match session_ref.update_addresses(record) {
+                Ok(revision) => revision,
+                Err(code) => {
+                    self.metrics.error.increment(1);
+                    return Some((
+                        noop_ack(),
+                        Packet::response(
+                            request_id,
+                            session_id.to_vec(),
+                            code,
+                            response::Register::default(),
+                        ),
+                    ));
+                }
+            },
+        };
         clock.touch(&session_ref.ts);
         self.metrics.start.increment(1);
+        // Updating a signed record on an established session must not change its
+        // existing UDP reachability, even if the global IP cache has changed.
+        if revision != 0 && !session_ref.addr_status.lock().is_pending() {
+            return Some((
+                self.ack.clone(),
+                Packet::response(
+                    request_id,
+                    session_id.to_vec(),
+                    StatusCode::Ok,
+                    response::Register {
+                        endpoints: session_ref.endpoint().into_iter().collect(),
+                        alternative_addresses_revision: revision,
+                    },
+                ),
+            ));
+        }
         match self.cache.get(&src) {
             Some((ts, v)) if ts.elapsed() < Duration::from_secs(60) => {
                 log::debug!(target: "request::register", "[{src}] resolving from cache: {v:?}");
@@ -123,7 +157,10 @@ impl RegisterHandler {
                         request_id,
                         session_id.to_vec(),
                         StatusCode::Ok,
-                        response::Register { endpoints },
+                        response::Register {
+                            endpoints,
+                            alternative_addresses_revision: revision,
+                        },
                     ),
                 ));
             }
@@ -159,7 +196,7 @@ impl RegisterHandler {
                     request_id,
                     session_id.to_vec(),
                     StatusCode::Ok,
-                    response::Register { endpoints },
+                    response::Register { endpoints, alternative_addresses_revision: revision },
                 );
                 spawn_local(async move {
                     let result = reply_socket.send_to(&data.encode_to_vec(), peer).await;

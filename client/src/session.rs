@@ -170,6 +170,8 @@ pub struct SessionLayer {
 
     // TODO: Could be per `Session`?
     processed_requests: Arc<Mutex<VecDeque<ReqFingerprint>>>,
+    // Order read-modify-write operations and their acknowledgements across client clones.
+    address_update: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -177,6 +179,9 @@ pub struct SessionLayerState {
     /// If address is None after registering endpoints on Server, that means
     /// we don't have public IP.
     public_addr: Option<SocketAddr>,
+    // Keep the signed record across relay reconnects. A reconnect may run
+    // inside an update, so reading this must not acquire address_update.
+    alternative_addresses: Option<proto::AlternativeAddresses>,
     /// Equals to `None` when not listening
     pub(crate) bind_addr: Option<SocketAddr>,
 
@@ -473,6 +478,7 @@ impl SessionLayer {
             registry: Default::default(),
             ingress_channel: Default::default(),
             processed_requests: Arc::new(Mutex::new(VecDeque::new())),
+            address_update: Default::default(),
         }
     }
 
@@ -1206,6 +1212,50 @@ impl SessionLayer {
         )))
     }
 
+    pub(crate) fn local_alternative_addresses(&self) -> Vec<proto::AlternativeAddress> {
+        self.state
+            .lock()
+            .alternative_addresses
+            .as_ref()
+            .map(|record| record.addresses.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn update_alternative_addresses(
+        &self,
+        update: impl FnOnce(&[proto::AlternativeAddress]) -> Vec<proto::AlternativeAddress>,
+    ) -> anyhow::Result<bool> {
+        let _guard = self.address_update.lock().await;
+        let (addresses, revision) = {
+            let state = self.state.lock();
+            let current = state.alternative_addresses.as_ref();
+            let revision = current
+                .map_or(0, |r| r.revision)
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("address revision overflow"))?;
+            (
+                update(current.map_or(&[], |r| r.addresses.as_slice())),
+                revision,
+            )
+        };
+        let signer = self.config.crypto.get(self.config.node_id).await?;
+        let record = ya_relay_core::alternative_addresses::sign(
+            addresses,
+            revision,
+            &self.config.session_crypto.pub_key(),
+            &signer,
+        )
+        .await?;
+        self.state.lock().alternative_addresses = Some(record.clone());
+        let session = self.server_session().await?;
+        let response = session.raw.register(vec![], Some(record)).await?;
+        match response.alternative_addresses_revision {
+            0 => Ok(false),
+            ack if ack == revision => Ok(true),
+            _ => bail!("relay acknowledged a different address revision"),
+        }
+    }
+
     pub async fn try_server_session(
         &self,
         node_id: NodeId,
@@ -1218,7 +1268,20 @@ impl SessionLayer {
             Err(SessionInitError::Relay(_, e)) | Err(SessionInitError::P2P(_, e)) => return Err(e),
         };
 
-        let endpoints = session.raw.register_endpoints(vec![]).await?;
+        let addresses = self.state.lock().alternative_addresses.clone();
+        let endpoints = match addresses {
+            None => session.raw.register_endpoints(vec![]).await?,
+            Some(record) => {
+                match session.raw.register(vec![], Some(record)).await {
+                    Ok(response) => response.endpoints,
+                    Err(e) => {
+                        // A rejected optional update must not prevent UDP reconnection.
+                        log::warn!("Failed to restore alternative addresses, retrying UDP registration: {e}");
+                        session.raw.register_endpoints(vec![]).await?
+                    }
+                }
+            }
+        };
 
         // If there is any (correct) endpoint on the list, that means we have public IP.
         if let Some(addr) = endpoints

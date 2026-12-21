@@ -24,8 +24,8 @@ use ya_relay_core::crypto::PublicKey;
 use ya_relay_core::identity::Identity;
 use ya_relay_core::server_session::SessionId;
 use ya_relay_core::NodeId;
-use ya_relay_proto::proto::Endpoint;
 use ya_relay_proto::proto::Protocol::Udp;
+use ya_relay_proto::proto::{AlternativeAddresses, Endpoint, StatusCode};
 
 use crate::state::hamming_distance;
 use crate::state::last_seen::{Clock, LastSeen};
@@ -184,6 +184,7 @@ pub struct Session {
     pub supported_encryptions: Vec<String>,
     pub addr_status: Mutex<AddrStatus>,
     pub session_key: Option<(PublicKey, HashMap<NodeId, Vec<u8>>)>,
+    pub(crate) alternative_addresses: Mutex<Option<Box<AlternativeAddresses>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -270,6 +271,31 @@ struct SessionData {
 }
 
 impl Session {
+    /// UDP retries may arrive after an update or a withdrawal. Keep the revision
+    /// even when the list is empty, and never replace it with an older one.
+    pub(crate) fn update_addresses(
+        &self,
+        record: &AlternativeAddresses,
+    ) -> Result<u64, StatusCode> {
+        let (key, _) = self.session_key.as_ref().ok_or(StatusCode::BadRequest)?;
+        ya_relay_core::alternative_addresses::verify(record, key, self.node_id)
+            .map_err(|_| StatusCode::BadRequest)?;
+
+        let mut current = self.alternative_addresses.lock();
+        if let Some(previous) = current.as_deref() {
+            if record.revision < previous.revision
+                || (record.revision == previous.revision && record != previous)
+            {
+                return Err(StatusCode::Conflict);
+            }
+            if record == previous {
+                return Ok(record.revision);
+            }
+        }
+        *current = Some(Box::new(record.clone()));
+        Ok(record.revision)
+    }
+
     pub fn endpoint(&self) -> Option<Endpoint> {
         match &*self.addr_status.lock() {
             AddrStatus::Valid(_) => Some(Endpoint {
@@ -652,6 +678,7 @@ impl SessionManager {
             supported_encryptions,
             addr_status,
             session_key,
+            alternative_addresses: Default::default(),
         });
 
         vacant.insert(session_ref.clone());
@@ -674,6 +701,7 @@ impl SessionManager {
             supported_encryptions: vec![],
             addr_status: Mutex::new(AddrStatus::Unknown),
             session_key: None,
+            alternative_addresses: Default::default(),
         });
         self.session_slot(&session_id)
             .lock()
@@ -695,6 +723,7 @@ impl SessionManager {
             supported_encryptions: Default::default(),
             addr_status: Mutex::new(AddrStatus::Unknown),
             session_key: None,
+            alternative_addresses: Default::default(),
         });
         self.session_slot(&session_id)
             .lock()
@@ -800,6 +829,7 @@ impl SessionManager {
                 keys,
                 supported_encryptions: node_info.supported_encryptions,
                 addr_status: Mutex::new(addr_status),
+                alternative_addresses: Default::default(),
                 session_key: None,
             });
             me.session_slot(&session.session_id)
@@ -834,6 +864,7 @@ impl SessionManager {
                 keys,
                 supported_encryptions: node_info.supported_encryptions,
                 addr_status: Mutex::new(addr_status),
+                alternative_addresses: Default::default(),
                 session_key: node_info
                     .session_key
                     .map(|(pk, nl)| (pk.decode().public_key, nl)),
@@ -864,6 +895,58 @@ mod tests {
 
     fn gen_node_id() -> NodeId {
         thread_rng().gen::<[u8; 20]>().into()
+    }
+
+    #[tokio::test]
+    async fn address_updates_are_idempotent_and_cannot_undo_a_withdrawal() {
+        use ya_relay_core::alternative_addresses::sign;
+        use ya_relay_core::crypto::{FallbackCrypto, SessionCrypto};
+        use ya_relay_proto::proto::AlternativeAddress;
+
+        let secret = ya_relay_core::key::generate();
+        let owner = Identity::from(secret.public());
+        let signer = FallbackCrypto::from(secret);
+        let key = SessionCrypto::generate().unwrap().pub_key();
+        let first = sign(vec![AlternativeAddress::iroh([1; 32])], 1, &key, &signer)
+            .await
+            .unwrap();
+        let conflicting = sign(vec![], 1, &key, &signer).await.unwrap();
+        let clear = sign(vec![], 2, &key, &signer).await.unwrap();
+        let manager = SessionManager::new();
+        let session = manager
+            .new_session(
+                &Clock::now(),
+                SessionId::generate(),
+                "127.0.0.1:1234".parse().unwrap(),
+                owner.node_id,
+                vec![owner],
+                vec![],
+                Some((key, HashMap::new())),
+            )
+            .ok()
+            .unwrap();
+        assert_eq!(session.update_addresses(&first), Ok(1));
+        assert_eq!(session.update_addresses(&first), Ok(1));
+        assert_eq!(
+            session.update_addresses(&conflicting),
+            Err(StatusCode::Conflict)
+        );
+        let mut invalid = clear.clone();
+        invalid.signature.clear();
+        assert_eq!(
+            session.update_addresses(&invalid),
+            Err(StatusCode::BadRequest)
+        );
+        assert_eq!(
+            session.alternative_addresses.lock().as_deref(),
+            Some(&first)
+        );
+        assert_eq!(session.update_addresses(&clear), Ok(2));
+        assert_eq!(session.update_addresses(&first), Err(StatusCode::Conflict));
+        assert_eq!(
+            session.alternative_addresses.lock().as_deref(),
+            Some(&clear)
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
+use ya_relay_client::model::{AlternativeAddress, IROH_TICKET_V1};
 use ya_relay_client::{ClientBuilder, FailFast};
 use ya_relay_core::crypto::{CryptoProvider, FallbackCryptoProvider};
 use ya_relay_core::key::generate;
@@ -14,6 +15,125 @@ use ya_relay_server::testing::server::init_test_server;
 
 use common::hack_make_ip_private;
 use common::spawn_receive;
+
+#[test_log::test(actix_rt::test)]
+async fn client_updates_one_network_without_losing_other_addresses() -> anyhow::Result<()> {
+    let wrapper = init_test_server().await?;
+    // No initial relay session. Publishing the first record must also work on demand.
+    let publisher = ClientBuilder::from_url(wrapper.url()).build().await?;
+    let other = publisher.clone();
+    let reader = ClientBuilder::from_url(wrapper.url()).build().await?;
+    let id = publisher.node_id();
+
+    // iroh-tickets 1.0.0 EndpointTicket::encode_bytes with a relay URL and 192.0.2.1:7777.
+    let ticket = [
+        b"\x00\x58".as_slice(),
+        &[0x66; 31],
+        b"\x02\x00\x17https://relay.example./\x01\x00\xc0\x00\x02\x01\xe1\x3c",
+    ]
+    .concat();
+    assert!(publisher.local_alternative_addresses().is_empty());
+    let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            publisher.set_alternative_address(IROH_TICKET_V1, ticket.clone()),
+            other.set_alternative_address("other.v1", [1, 0, 255]),
+        )
+    })
+    .await??;
+    assert!(a && b);
+    assert_eq!(
+        reader.find_alternative_address(id, IROH_TICKET_V1).await?,
+        Some(ticket)
+    );
+    assert_eq!(reader.find_alternative_address(id, "iroh").await?, None);
+    let published = reader.find_alternative_addresses(id).await?;
+    assert_eq!(published.len(), 2);
+    assert_eq!(other.local_alternative_addresses(), published);
+    assert!(other.set_alternative_address("other.v1", []).await.is_err());
+    assert_eq!(publisher.local_alternative_addresses(), published);
+
+    assert!(other.set_alternative_address("other.v1", [9]).await?);
+    assert_eq!(
+        reader.find_alternative_address(id, "other.v1").await?,
+        Some(vec![9])
+    );
+    assert_eq!(reader.find_alternative_addresses(id).await?.len(), 2);
+    assert!(publisher.remove_alternative_address(IROH_TICKET_V1).await?);
+    assert_eq!(
+        reader.find_alternative_address(id, IROH_TICKET_V1).await?,
+        None
+    );
+    assert_eq!(
+        reader.find_alternative_address(id, "other.v1").await?,
+        Some(vec![9])
+    );
+    assert_eq!(other.local_alternative_addresses().len(), 1);
+    Ok(())
+}
+
+#[test_log::test(actix_rt::test)]
+async fn discover_alternative_addresses_without_opening_a_peer_connection() -> anyhow::Result<()> {
+    let wrapper = init_test_server().await?;
+    let mut crypto = FallbackCryptoProvider::default();
+    crypto.add(generate());
+    let alias = crypto.aliases().await?[0];
+    let publisher = ClientBuilder::from_url(wrapper.url())
+        .crypto(crypto)
+        .connect(FailFast::Yes)
+        .build()
+        .await?;
+    let reader = ClientBuilder::from_url(wrapper.url())
+        .connect(FailFast::Yes)
+        .build()
+        .await?;
+
+    let id = publisher.node_id();
+    assert!(reader.find_alternative_addresses(id).await?.is_empty());
+    let legacy = reader.find_node(id).await?;
+    let addresses = vec![
+        AlternativeAddress::iroh([7; 32]),
+        AlternativeAddress {
+            network: "other-p2p.v1".into(),
+            address: vec![0, 255, 13],
+        },
+    ];
+    assert!(
+        publisher
+            .set_alternative_addresses(addresses.clone())
+            .await?
+    );
+    let discovered = reader.find_alternative_addresses(alias).await?;
+    assert_eq!(discovered, addresses);
+    assert_eq!(discovered[0].iroh_endpoint_id(), Some([7; 32]));
+    assert_eq!(discovered[1].iroh_endpoint_id(), None);
+    assert_eq!(reader.sessions().await.len(), 1);
+    let classic = reader.find_node(id).await?;
+    assert_eq!(classic.endpoints, legacy.endpoints);
+    assert!(classic.alternative_addresses.is_none());
+
+    // Alternative discovery must work even when the UDP endpoint is private.
+    wrapper.remove_node_endpoints(id).await;
+    let changed = vec![AlternativeAddress::iroh([8; 32])];
+    assert!(publisher.set_alternative_addresses(changed.clone()).await?);
+    assert!(reader.find_node(id).await?.endpoints.is_empty());
+    assert_eq!(reader.find_alternative_addresses(id).await?, changed);
+    assert!(publisher
+        .set_alternative_addresses(vec![AlternativeAddress::default()])
+        .await
+        .is_err());
+    // Drop the server-side state so a successful lookup requires re-publication.
+    let sessions = wrapper.server.sessions();
+    let old_id = sessions.node_session(id).unwrap().session_id;
+    sessions.remove_session(&old_id).unwrap();
+    assert!(sessions.node_session(id).is_none());
+    publisher.reconnect_server().await;
+    assert_eq!(reader.find_alternative_addresses(id).await?, changed);
+    assert!(publisher.set_alternative_addresses(vec![]).await?);
+    assert!(reader.find_alternative_addresses(alias).await?.is_empty());
+    publisher.reconnect_server().await;
+    assert!(reader.find_alternative_addresses(id).await?.is_empty());
+    Ok(())
+}
 
 #[cfg(feature = "encryption")]
 #[test_log::test(actix_rt::test)]
