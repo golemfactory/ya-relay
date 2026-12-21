@@ -18,7 +18,7 @@ jobs:
     name: Clean build (${{ matrix.replica }})
     runs-on: ubuntu-22.04
     container:
-      image: debian:13-slim@sha256:7378260c0a098d27ac206225db5e7d92b8c7c84ea7afccc86eeb513756bbd392
+      image: debian:13.7-slim@sha256:7378260c0a098d27ac206225db5e7d92b8c7c84ea7afccc86eeb513756bbd392
     defaults:
       run:
         shell: bash
@@ -31,10 +31,13 @@ jobs:
       CARGO_INCREMENTAL: '0'
       PROTOC: /usr/bin/protoc
       YA_RELAY_BUILD_NUMBER: release
+      SERVER_FEATURES: metrics,ui,small
     steps:
       - name: Install Debian build dependencies
         run: |
           set -euo pipefail
+          test "$(cat /etc/debian_version)" = 13.7
+          test "$(dpkg --print-architecture)" = amd64
           apt-get update
           apt-get install --no-install-recommends -y ca-certificates curl git build-essential cmake protobuf-compiler python3 dpkg-dev file xz-utils
           {
@@ -88,7 +91,7 @@ jobs:
         run: cargo +1.97.0 fetch --locked --target x86_64-unknown-linux-gnu
 
       - name: Build without dependency resolution or downloads
-        run: cargo +1.97.0 build --frozen --release --target x86_64-unknown-linux-gnu -p ya-relay-server --features ui,metrics
+        run: cargo +1.97.0 build --frozen --release --target x86_64-unknown-linux-gnu -p ya-relay-server --features "$SERVER_FEATURES"
 
       - name: Package and smoke test
         run: bash scripts/ci/package-release.sh
@@ -106,7 +109,7 @@ jobs:
     needs: build
     runs-on: ubuntu-22.04
     container:
-      image: debian:13-slim@sha256:7378260c0a098d27ac206225db5e7d92b8c7c84ea7afccc86eeb513756bbd392
+      image: debian:13.7-slim@sha256:7378260c0a098d27ac206225db5e7d92b8c7c84ea7afccc86eeb513756bbd392
     defaults:
       run:
         shell: bash
@@ -115,7 +118,9 @@ jobs:
       - name: Install artifact download runtime
         run: |
           apt-get update
-          apt-get install --no-install-recommends -y ca-certificates libstdc++6 git python3
+          test "$(cat /etc/debian_version)" = 13.7
+          test "$(dpkg --print-architecture)" = amd64
+          apt-get install --no-install-recommends -y ca-certificates libstdc++6 git python3 curl
       - name: Require both builds to succeed
         env:
           BUILD_RESULT: ${{ needs.build.result }}
@@ -134,15 +139,20 @@ jobs:
           (cd replicas/release-2 && sha256sum --check SHA256SUMS)
           cmp replicas/release-1/ya-relay-server replicas/release-2/ya-relay-server
           cmp replicas/release-1/*.deb replicas/release-2/*.deb
+          cmp replicas/release-1/*.tar.gz replicas/release-2/*.tar.gz
+          cmp replicas/release-1/release.toml replicas/release-2/release.toml
           cmp replicas/release-1/Cargo.lock replicas/release-2/Cargo.lock
           cp -a replicas/release-1 dist
-      - name: Install and run the package on Debian 13
+      - name: Install and run the package on Debian 13.7
         run: |
           set -euo pipefail
           apt-get install --no-install-recommends -y ./dist/*.deb
+          cmp /usr/bin/ya-relay-server dist/ya-relay-server
           /usr/bin/ya-relay-server --version
           /usr/bin/ya-relay-server --help > /dev/null
           python3 scripts/ci/smoke-http.py /usr/bin/ya-relay-server
+      - name: Check the Packslip archive and verify a local test signature
+        run: bash scripts/ci/test-packslip.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: verified-release
@@ -169,10 +179,38 @@ jobs:
         with:
           subject-checksums: dist/SHA256SUMS
 
+  packslip:
+    name: Sign the verified archive with Packslip
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: attest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: verified-release
+          path: dist
+      - run: cd dist && sha256sum --check SHA256SUMS
+      - uses: jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041 # v1.12.1
+        with:
+          manifest: dist/release.toml
+          artifacts: dist/*.tar.gz
+          attest: "link"
+          upload: "false"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-packslip
+          path: packslip/packslip.sigstore.json
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Publish immutable release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [verify, attest]
+    needs: [verify, attest, packslip]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
@@ -181,6 +219,10 @@ jobs:
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: verified-release
+          path: dist
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: signed-packslip
           path: dist
       - name: Publish once, after all assets are uploaded
         env:
@@ -192,5 +234,5 @@ jobs:
           cd dist
           sha256sum --check SHA256SUMS
           gh release create "$RELEASE_TAG" --verify-tag --draft --title "ya-relay-server ${RELEASE_TAG#v}" --notes-file RELEASE-NOTES.md
-          gh release upload "$RELEASE_TAG" ya-relay-server ./*.deb Cargo.lock BUILD-INFO.json SHA256SUMS RELEASE-NOTES.md ELF-VERSIONS.txt LINKED-LIBRARIES.txt
+          gh release upload "$RELEASE_TAG" ya-relay-server ./*.deb ./*.tar.gz release.toml packslip.sigstore.json Cargo.lock BUILD-INFO.json SHA256SUMS RELEASE-NOTES.md ELF-VERSIONS.txt LINKED-LIBRARIES.txt
           gh release edit "$RELEASE_TAG" --draft=false --latest
