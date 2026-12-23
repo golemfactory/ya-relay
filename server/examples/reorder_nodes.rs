@@ -63,7 +63,7 @@ impl PrefixTree {
 }
 
 fn main() -> anyhow::Result<()> {
-    let sm = SessionManager::load("./sessions_v2.state".as_ref())?;
+    let sm = SessionManager::load(".".as_ref())?;
     let mut pt: Box<PrefixTree> = Box::default();
     for (node_id, sessions) in sm.nodes_for(Selector::All, usize::MAX) {
         let n_sessions = sessions.len();

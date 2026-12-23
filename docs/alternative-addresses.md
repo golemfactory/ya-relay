@@ -69,16 +69,29 @@ existing relay client. Discard invalid records and never dial an unverified hint
   field and returns no revision, so the client returns `false`. A missing
   record on an existing node gives an empty list. A failed request, unknown
   node, invalid signature or missing identity proof gives an error.
-- The client keeps the latest locally signed list across relay reconnects,
-  even after a network error. The server stores it in memory per session.
-  The existing session snapshot format is unchanged. If a relay restores
-  sessions after a restart, publish again or reconnect to restore the list.
+- The client keeps the latest signed list across network errors and registers
+  it again when it reconnects to the relay.
 - `Request.Register` field 2 carries a signed record. An absent field leaves
   an existing record intact. `Response.Register` field 2 acknowledges the
   revision. Setting field 3 of `Request.Node` asks for the signed record
   (field 9 of `Response.Node`) and just the proofs needed to verify it.
   Regular node, slot and neighbourhood lookups keep their existing behavior.
   Alternative addresses never enter the UDP endpoint list or IP checker.
+
+## Restoring sessions
+
+When the relay saves its state, `sessions_v3.state` includes the signed
+address record for each session that published one. A signed empty list
+preserves the withdrawal revision. On startup the relay verifies each
+record against the session key and the default identity before it exposes
+the session for discovery. If a record fails verification, the relay skips
+that session so the client can reconnect and register again.
+
+The relay reads `sessions_v2.state` when the v3 file is absent, then
+`sessions.state` if both newer files are absent. These older snapshots
+contain no alternative addresses. After upgrading from one of them, a
+client must reconnect or publish once to restore its addresses. Subsequent
+v3 restores retain them without a new registration.
 
 ## Size limits
 
