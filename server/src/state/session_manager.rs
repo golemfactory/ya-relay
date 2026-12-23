@@ -25,7 +25,7 @@ use ya_relay_core::identity::Identity;
 use ya_relay_core::server_session::SessionId;
 use ya_relay_core::NodeId;
 use ya_relay_proto::proto::Protocol::Udp;
-use ya_relay_proto::proto::{AlternativeAddresses, Endpoint, StatusCode};
+use ya_relay_proto::proto::{AlternativeAddresses, Endpoint, Message, StatusCode};
 
 use crate::state::hamming_distance;
 use crate::state::last_seen::{Clock, LastSeen};
@@ -258,9 +258,10 @@ struct SessionDataOld {
     flags: u64,
 }
 
-// WARN: Never change this struct.
+// MessagePack encodes these fields by position. Keep the v2 prefix intact
+// and append the signed record as a single optional protobuf byte string.
 #[derive(Serialize, Deserialize)]
-struct SessionData {
+struct SessionDataV3 {
     session_id: SessionId,
     peer: SocketAddr,
     session_key: Option<(PubKey, HashMap<NodeId, Vec<u8>>)>,
@@ -268,6 +269,8 @@ struct SessionData {
     supported_encryptions: Vec<String>,
     addr_valid: bool,
     flags: u64,
+    #[serde(default)]
+    alternative_addresses: Option<serde_bytes::ByteBuf>,
 }
 
 impl Session {
@@ -784,9 +787,15 @@ impl SessionManager {
                 .open(path)?,
         );
 
+        self.write_sessions(&mut f)?;
+        f.flush()?;
+        Ok(())
+    }
+
+    fn write_sessions(&self, mut f: impl Write) -> anyhow::Result<()> {
         for shard in &self.sessions {
             for s in shard.lock().values() {
-                let session_data = SessionData {
+                let session_data = SessionDataV3 {
                     session_id: s.session_id,
                     peer: s.peer,
                     session_key: s
@@ -797,12 +806,16 @@ impl SessionManager {
                     supported_encryptions: s.supported_encryptions.clone(),
                     keys: s.keys.iter().map(Into::into).collect(),
                     addr_valid: s.addr_status.lock().is_valid(),
+                    // A signed withdrawal still carries the latest accepted revision.
+                    alternative_addresses: s
+                        .alternative_addresses
+                        .lock()
+                        .as_deref()
+                        .map(|record| serde_bytes::ByteBuf::from(record.encode_to_vec())),
                 };
                 rmp_serde::encode::write(&mut f, &session_data)?;
             }
         }
-        f.flush()?;
-
         Ok(())
     }
 
@@ -841,13 +854,39 @@ impl SessionManager {
         Ok(me)
     }
 
-    pub fn load(path: &Path) -> anyhow::Result<Arc<Self>> {
-        let mut f = io::BufReader::new(fs::OpenOptions::new().read(true).open(path)?);
+    pub(crate) const SNAPSHOT_FILE: &'static str = "sessions_v3.state";
 
+    // Only fall back when a file is absent. A damaged snapshot must not
+    // resurrect stale sessions from an older file.
+    pub(crate) fn load_from_dir(dir: &Path) -> anyhow::Result<Option<Arc<Self>>> {
+        for name in [Self::SNAPSHOT_FILE, "sessions_v2.state", "sessions.state"] {
+            let path = dir.join(name);
+            if path.try_exists()? {
+                let manager = if name == "sessions.state" {
+                    Self::load_old(&path)?
+                } else {
+                    Self::read_sessions(io::BufReader::new(fs::File::open(&path)?))?
+                };
+                log::info!("Loaded {} sessions from {name}", manager.num_sessions());
+                return Ok(Some(manager));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read the preferred snapshot in a state directory or an explicit v2/v3 file.
+    pub fn load(path: &Path) -> anyhow::Result<Arc<Self>> {
+        if path.is_dir() {
+            return Self::load_from_dir(path)?.context("no session snapshot in directory");
+        }
+        Self::read_sessions(io::BufReader::new(fs::File::open(path)?))
+    }
+
+    fn read_sessions(mut f: impl BufRead) -> anyhow::Result<Arc<Self>> {
         let me = Self::new();
 
         while has_data(&mut f)? {
-            let node_info: SessionData =
+            let node_info: SessionDataV3 =
                 rmp_serde::decode::from_read(&mut f).context("decoding state")?;
             let addr_status = if node_info.addr_valid {
                 AddrStatus::Valid(Instant::now())
@@ -869,6 +908,14 @@ impl SessionManager {
                     .session_key
                     .map(|(pk, nl)| (pk.decode().public_key, nl)),
             });
+            if let Some(record) = node_info.alternative_addresses {
+                // Validate as on registration. An invalid record must force this
+                // client to reconnect instead of silently losing its revision.
+                if session.update_addresses(&record).is_err() {
+                    log::warn!("Skipping restored session with invalid alternative addresses");
+                    continue;
+                }
+            }
             me.session_slot(&session.session_id)
                 .lock()
                 .insert(session.session_id, session.clone());
@@ -885,13 +932,23 @@ fn has_data<R: BufRead>(r: &mut R) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-
     use rand::{thread_rng, Rng};
 
     use ya_relay_core::NodeId;
 
     use super::*;
+
+    // Frozen MessagePack layout used by sessions_v2.state.
+    #[derive(Serialize)]
+    struct SessionDataV2 {
+        session_id: SessionId,
+        peer: SocketAddr,
+        session_key: Option<(PubKey, HashMap<NodeId, Vec<u8>>)>,
+        keys: Vec<PubKey>,
+        supported_encryptions: Vec<String>,
+        addr_valid: bool,
+        flags: u64,
+    }
 
     fn gen_node_id() -> NodeId {
         thread_rng().gen::<[u8; 20]>().into()
@@ -945,6 +1002,16 @@ mod tests {
         assert_eq!(
             session.alternative_addresses.lock().as_deref(),
             Some(&first)
+        );
+        assert_eq!(session.update_addresses(&clear.encode_to_vec()), Ok(2));
+
+        let mut bytes = Vec::new();
+        manager.write_sessions(&mut bytes).unwrap();
+        let restored = SessionManager::read_sessions(bytes.as_slice()).unwrap();
+        let session = restored.session(&session.session_id).unwrap();
+        assert_eq!(
+            session.alternative_addresses.lock().as_deref(),
+            Some(&clear)
         );
         assert_eq!(session.update_addresses(&clear.encode_to_vec()), Ok(2));
         assert_eq!(
@@ -1078,33 +1145,79 @@ mod tests {
         assert_eq!(v1, &v2[1..=10]);
     }
 
-    #[test_log::test]
-    fn test_save_load() {
-        let mut buffer = Vec::new();
-
-        for _ in 0..15 {
-            let session_id = SessionId::generate();
-            let peer = "127.0.0.1:40".parse().unwrap();
-            let inner = [0u8; 64];
-            let key = PubKey { inner };
-
-            let data = SessionData {
-                session_id,
-                peer,
+    #[test]
+    fn v2_snapshots_restore_sessions_without_addresses() -> anyhow::Result<()> {
+        let mut bytes = vec![];
+        let owner = Identity::from(ya_relay_core::key::generate().public());
+        let alias = Identity::from(ya_relay_core::key::generate().public());
+        let session_id = SessionId::generate();
+        let data = SessionDataV2 {
+            session_id,
+            peer: "127.0.0.1:40".parse()?,
+            session_key: Some((PubKey::from(&owner), HashMap::new())),
+            keys: vec![PubKey::from(&owner), PubKey::from(&alias)],
+            supported_encryptions: vec!["Aes256GcmSiv".to_owned()],
+            addr_valid: true,
+            flags: 0,
+        };
+        rmp_serde::encode::write(&mut bytes, &data)?;
+        let second = SessionId::generate();
+        rmp_serde::encode::write(
+            &mut bytes,
+            &SessionDataV2 {
+                session_id: second,
                 session_key: None,
-                keys: vec![key],
-                supported_encryptions: vec![],
-                addr_valid: false,
-                flags: 0,
-            };
-            rmp_serde::encode::write(&mut buffer, &data).unwrap();
-        }
-        log::info!("{} bytes written", buffer.len());
-        let mut c = io::Cursor::new(&buffer);
-        while has_data(&mut c).unwrap() {
-            let data: SessionData = rmp_serde::decode::from_read(&mut c).unwrap();
-            log::info!("decoded {}", data.session_id);
-        }
+                ..data
+            },
+        )?;
+
+        let restored = SessionManager::read_sessions(bytes.as_slice())?;
+        assert_eq!(restored.num_sessions(), 2);
+        let session = restored.session(&session_id).unwrap();
+        assert_eq!(session.node_id, owner.node_id);
+        assert!(session.session_key.is_some());
+        assert!(session.addr_status.lock().is_valid());
+        assert!(session.alternative_addresses.lock().is_none());
+        assert!(restored.session(&second).unwrap().session_key.is_none());
+        assert!(restored.node_session(alias.node_id).is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_skips_a_record_bound_to_another_session_key() -> anyhow::Result<()> {
+        use ya_relay_core::alternative_addresses::sign;
+        use ya_relay_core::crypto::{FallbackCrypto, SessionCrypto};
+
+        let secret = ya_relay_core::key::generate();
+        let owner = Identity::from(secret.public());
+        let signer = FallbackCrypto::from(secret);
+        let original_key = SessionCrypto::generate()?.pub_key();
+        let record = sign(vec![], 3, &original_key, &signer).await?;
+        let mut bytes = vec![];
+        let mut data = SessionDataV3 {
+            session_id: SessionId::generate(),
+            peer: "127.0.0.1:40".parse()?,
+            session_key: Some((SessionCrypto::generate()?.pub_key().into(), HashMap::new())),
+            keys: vec![PubKey::from(&owner)],
+            supported_encryptions: vec![],
+            addr_valid: false,
+            flags: 0,
+            alternative_addresses: Some(record.encode_to_vec().into()),
+        };
+        let invalid = data.session_id;
+        rmp_serde::encode::write(&mut bytes, &data)?;
+        data.session_id = SessionId::generate();
+        data.alternative_addresses = None;
+        rmp_serde::encode::write(&mut bytes, &data)?;
+
+        let restored = SessionManager::read_sessions(bytes.as_slice())?;
+        assert!(restored.session(&invalid).is_none());
+        assert_eq!(restored.num_sessions(), 1);
+        assert_eq!(
+            restored.node_session(owner.node_id).unwrap().session_id,
+            data.session_id
+        );
+        Ok(())
     }
 
     #[test]

@@ -21,8 +21,8 @@ use common::is_public_ip;
 #[derive(Parser)]
 #[command(about = "Probe public, address-valid nodes from a relay state file")]
 struct Args {
-    /// Path to the sessions_v2.state file.
-    #[arg(default_value = "sessions_v2.state")]
+    /// Relay state directory or path to a v2/v3 session snapshot.
+    #[arg(default_value = ".")]
     state_file: PathBuf,
 
     /// Maximum time to wait for a handshake response.

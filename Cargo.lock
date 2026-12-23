@@ -3881,6 +3881,7 @@ dependencies = [
  "simple-logging",
  "smoltcp",
  "structopt",
+ "tempfile",
  "test-case",
  "test-log",
  "thiserror 1.0.69",

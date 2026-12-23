@@ -11,8 +11,8 @@ use common::is_public_ip;
 #[derive(Parser)]
 #[command(about = "List nodes with a public IP address from a relay state file")]
 struct Args {
-    /// Path to the sessions_v2.state file.
-    #[arg(default_value = "sessions_v2.state")]
+    /// Relay state directory or path to a v2/v3 session snapshot.
+    #[arg(default_value = ".")]
     state_file: PathBuf,
 }
 

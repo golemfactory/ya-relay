@@ -77,6 +77,61 @@ async fn client_updates_one_network_without_losing_other_addresses() -> anyhow::
 }
 
 #[test_log::test(actix_rt::test)]
+async fn restored_session_serves_signed_addresses_without_reconnecting() -> anyhow::Result<()> {
+    use ya_relay_server::testing::server::{init_test_server_with_config, test_default_config};
+
+    let state = tempfile::tempdir()?;
+    let original = init_test_server().await?;
+    let mut crypto = FallbackCryptoProvider::default();
+    crypto.add(generate());
+    let alias = crypto.aliases().await?[0];
+    let publisher = ClientBuilder::from_url(original.url())
+        .crypto(crypto)
+        .connect(FailFast::Yes)
+        .build()
+        .await?;
+    let owner = publisher.node_id();
+    let addresses = vec![
+        AlternativeAddress {
+            network: IROH_TICKET_V1.into(),
+            address: vec![0, 1, 255],
+        },
+        AlternativeAddress {
+            network: "iroh-delegation.v1".into(),
+            address: vec![2, 0, 3],
+        },
+    ];
+    assert!(
+        publisher
+            .set_alternative_addresses(addresses.clone())
+            .await?
+    );
+    let id = original
+        .server
+        .sessions()
+        .node_session(owner)
+        .unwrap()
+        .session_id;
+    original.server.save_state(state.path())?;
+    assert!(state.path().join("sessions_v3.state").is_file());
+    // An older snapshot left over from an upgrade must not mask v3.
+    std::fs::write(state.path().join("sessions_v2.state"), [])?;
+
+    // Keep the original relay bound. The publisher only knows its port, so it
+    // cannot repair the snapshot by reconnecting to the second relay.
+    let mut config = test_default_config();
+    config.state_dir = Some(state.path().to_owned());
+    let restored = init_test_server_with_config(config).await?;
+    let sessions = restored.server.sessions();
+    assert_eq!(sessions.node_session(owner).unwrap().session_id, id);
+    assert_eq!(sessions.node_session(alias).unwrap().session_id, id);
+    let reader = ClientBuilder::from_url(restored.url()).build().await?;
+    assert_eq!(reader.find_alternative_addresses(owner).await?, addresses);
+    assert_eq!(reader.find_alternative_addresses(alias).await?, addresses);
+    Ok(())
+}
+
+#[test_log::test(actix_rt::test)]
 async fn discover_alternative_addresses_without_opening_a_peer_connection() -> anyhow::Result<()> {
     let wrapper = init_test_server().await?;
     let mut crypto = FallbackCryptoProvider::default();

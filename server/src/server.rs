@@ -81,20 +81,11 @@ fn slots_path<P: AsRef<Path>>(state_dir: P) -> PathBuf {
     state_dir.as_ref().join("slots.state")
 }
 
-#[inline]
-fn sessions_old_path<P: AsRef<Path>>(state_dir: P) -> PathBuf {
-    state_dir.as_ref().join("sessions.state")
-}
-
-#[inline]
-fn sessions_path<P: AsRef<Path>>(state_dir: P) -> PathBuf {
-    state_dir.as_ref().join("sessions_v2.state")
-}
-
 impl Server {
     pub fn save_state(&self, state_dir: &Path) -> anyhow::Result<()> {
         self.slot_manager.save(&slots_path(state_dir))?;
-        self.session_manager.save(&sessions_path(state_dir))?;
+        self.session_manager
+            .save(&state_dir.join(SessionManager::SNAPSHOT_FILE))?;
         Ok(())
     }
 
@@ -130,33 +121,12 @@ pub async fn run(config: &Config) -> anyhow::Result<Server> {
         } else {
             None
         };
-        let sessions = sessions_path(state_dir);
-        let sessions_old = sessions_old_path(state_dir);
-        let session_manager = if sessions.exists() {
-            match SessionManager::load(&sessions) {
-                Ok(v) => {
-                    log::info!("Sessions loaded");
-                    Some(v)
-                }
-                Err(e) => {
-                    log::error!("Failed to load sessions: {e}");
-                    None
-                }
+        let session_manager = match SessionManager::load_from_dir(state_dir) {
+            Ok(manager) => manager,
+            Err(e) => {
+                log::error!("Failed to load sessions: {e}");
+                None
             }
-        } else if sessions_old.exists() {
-            match SessionManager::load_old(&sessions_old) {
-                Ok(v) => {
-                    let n = v.num_sessions();
-                    log::info!("Sessions {n} loaded from old state");
-                    Some(v)
-                }
-                Err(e) => {
-                    log::error!("Failed to load old sessions: {e}");
-                    None
-                }
-            }
-        } else {
-            None
         };
 
         (
